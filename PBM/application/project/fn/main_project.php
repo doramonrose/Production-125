@@ -6571,7 +6571,7 @@ function getProjectActivityList($db_connection, $id)
 {
     $id = mysqli_real_escape_string($db_connection, $id); // ป้องกัน SQL Injection
 
-    $query = "SELECT * FROM project_activity WHERE code_pre_project = '$id'  AND status != '99' ORDER BY id ASC";
+    $query = "SELECT * FROM project_activity WHERE code_pre_project = '$id'  AND status != '99' ORDER BY CASE WHEN activity_no IS NULL OR activity_no <= 0 THEN 1 ELSE 0 END ASC, activity_no ASC, id ASC";
     $result = mysqli_query($db_connection, $query);
 
     $list = [];
@@ -7669,6 +7669,9 @@ if (!function_exists('pm_pbm_format_withdraw_status_label')) {
 	{
 		$st = trim((string)($withdraw['status'] ?? ''));
 		$raw = strtolower(trim((string)($withdraw['raw_status'] ?? '')));
+		if ($raw === 'deleted') {
+			return 'ลบรายการ';
+		}
 		if ($st === '' && $raw !== '') {
 			$st = $raw;
 		}
@@ -7972,12 +7975,15 @@ if (!function_exists('pm_exclude_cancelled_budget_disbursements')) {
             foreach ($activity['items'] as &$item) {
                 foreach ($item['lines'] as &$line) {
                     $status = strtolower(trim((string)($line['withdraw_raw_status'] ?? '')));
-                    if (!in_array($status, ['cancelled', 'canceled'], true)) {
+                    if (!in_array($status, ['cancelled', 'canceled', 'deleted'], true)) {
                         continue;
                     }
                     $amount = (float)($line['amount'] ?? 0);
                     $line['cancelled_amount'] = $line['cancelled_amount'] ?? $amount;
                     $line['is_cancelled'] = true;
+                    if ($status === 'deleted') {
+                        $line['is_deleted'] = true;
+                    }
                     $line['amount'] = 0.0;
                     $item['disbursed'] = round((float)($item['disbursed'] ?? 0) - $amount, 2);
                     $activity['disbursed'] = round((float)($activity['disbursed'] ?? 0) - $amount, 2);
@@ -9499,6 +9505,32 @@ if (!function_exists('pm_consistency_set_copy')) {
 }
 
 /**
+ * แมป id => name ทุกแถวจากตารางตั้งค่า (ไม่ตัดชื่อซ้ำข้ามปี เพื่อให้ id เก่า/ใหม่แสดงชื่อจริงครบ)
+ *
+ * @param mysqli|null $db
+ * @return array<string, string>
+ */
+if (!function_exists('pm_get_set_name_map_by_id')) {
+    function pm_get_set_name_map_by_id($db, string $table): array
+    {
+        $allowed = ['set_side' => true, 'set_ap' => true, 'set_so' => true, 'set_type' => true];
+        if (!($db instanceof mysqli) || !isset($allowed[$table])) {
+            return [];
+        }
+        $out = [];
+        $q = @mysqli_query($db, "SELECT id, name FROM {$table} ORDER BY id ASC");
+        while ($q && ($r = mysqli_fetch_assoc($q))) {
+            $id = trim((string)($r['id'] ?? ''));
+            $name = trim((string)($r['name'] ?? ''));
+            if ($id !== '' && $name !== '') {
+                $out[$id] = $name;
+            }
+        }
+        return $out;
+    }
+}
+
+/**
  * จัดกลุ่มสรุปคำขอขอบรรจุตามความสอดคล้อง
  * เดิมผูกแค่ code_kpi_type = '1'|'2' ทำให้โครงการที่ set_type ใช้ id อื่นถูกมองว่าไม่มีความสอดคล้อง
  * รองรับ: ลำดับประเภทจาก getKpiTypes(), อนุมานจาก code_ap/code_side, ชื่อจาก getSetType, หรือมีแต่ KR ใน project_consistency_kpi
@@ -9565,7 +9597,12 @@ function pm_include_consistency_bucket_meta($db_KPI, $db_Project, $mPc, array $i
         $mConsKind = 'strategic';
         if ($apid !== '') {
             $mConsKey = 'ap:' . $apid;
-            $mConsLabel = $include_ap_name_by_id[$apid] ?? ('แผนปฏิบัติการ (AP) (' . $apid . ')');
+            $apName = trim((string)($include_ap_name_by_id[$apid] ?? ''));
+            if ($apName === '' && $db_KPI && function_exists('getSetAP')) {
+                $apRow = getSetAP($db_KPI, $apid);
+                $apName = trim((string)($apRow['name'] ?? ''));
+            }
+            $mConsLabel = ($apName !== '') ? $apName : ('แผนปฏิบัติการ (AP) (' . $apid . ')');
         } else {
             $mConsKey = 'strategic:pending';
             $mConsLabel = 'เชิงยุทธศาสตร์ (ยังไม่เลือก AP)';
@@ -9578,7 +9615,12 @@ function pm_include_consistency_bucket_meta($db_KPI, $db_Project, $mPc, array $i
         $mConsKind = 'mission';
         if ($sideid !== '') {
             $mConsKey = 'side:' . $sideid;
-            $mConsLabel = $include_side_name_by_id[$sideid] ?? ('ด้าน (' . $sideid . ')');
+            $sideName = trim((string)($include_side_name_by_id[$sideid] ?? ''));
+            if ($sideName === '' && $db_KPI && function_exists('getSetSide')) {
+                $sdRow = getSetSide($db_KPI, $sideid);
+                $sideName = trim((string)($sdRow['name'] ?? ''));
+            }
+            $mConsLabel = ($sideName !== '') ? $sideName : ('ด้าน (' . $sideid . ')');
         } else {
             $mConsKey = 'mission:pending';
             $mConsLabel = 'เชิงพันธกิจ (ยังไม่เลือกด้าน)';
@@ -10205,8 +10247,10 @@ function buildIncludeRequestSummaryProjectBuckets($db_Project, $db_KPI, $request
         return [];
     }
 
-    $include_ap_name_by_id = [];
-    if (function_exists('getAPList')) {
+    $include_ap_name_by_id = function_exists('pm_get_set_name_map_by_id')
+        ? pm_get_set_name_map_by_id($db_KPI, 'set_ap')
+        : [];
+    if (empty($include_ap_name_by_id) && function_exists('getAPList')) {
         foreach (getAPList($db_KPI) as $__aprow) {
             $__apid = (string)($__aprow['id'] ?? '');
             if ($__apid !== '') {
@@ -10214,8 +10258,10 @@ function buildIncludeRequestSummaryProjectBuckets($db_Project, $db_KPI, $request
             }
         }
     }
-    $include_side_name_by_id = [];
-    if (function_exists('getSideList')) {
+    $include_side_name_by_id = function_exists('pm_get_set_name_map_by_id')
+        ? pm_get_set_name_map_by_id($db_KPI, 'set_side')
+        : [];
+    if (empty($include_side_name_by_id) && function_exists('getSideList')) {
         foreach (getSideList($db_KPI) as $__sdrow) {
             $__sid = (string)($__sdrow['id'] ?? '');
             if ($__sid !== '') {
@@ -10285,7 +10331,11 @@ function buildIncludeRequestSummaryProjectBuckets($db_Project, $db_KPI, $request
     foreach ($buckets as $b) {
         $sgKey = (string)($b['section_group'] ?? '');
         $labKey = (string)($b['label'] ?? '');
-        $map[$sgKey . "\0" . $labKey] = $b['items'];
+        $fullKey = $sgKey . "\0" . $labKey;
+        if (!isset($map[$fullKey])) {
+            $map[$fullKey] = [];
+        }
+        $map[$fullKey] = array_merge($map[$fullKey], is_array($b['items'] ?? null) ? $b['items'] : []);
     }
 
     return $map;

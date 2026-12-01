@@ -2929,6 +2929,13 @@ if (!function_exists('pm_render_budget_expense_report_table')) {
 								$itemNo = trim((string)($it['budget_no'] ?? ''));
 								$itemLabel = ($itemNo !== '' ? $itemNo . ' ' : '') . (string)($it['name'] ?? '-');
 								$itemLines = is_array($it['lines'] ?? null) ? $it['lines'] : [];
+								$itemLines = array_values(array_filter($itemLines, static function ($ln) {
+									if (!is_array($ln)) {
+										return false;
+									}
+									$rawSt = strtolower(trim((string)($ln['withdraw_raw_status'] ?? '')));
+									return $rawSt !== 'deleted' && empty($ln['is_deleted']);
+								}));
 								if (function_exists('pm_group_budget_disburse_lines_for_display')) {
 									$itemLines = pm_group_budget_disburse_lines_for_display($itemLines);
 								}
@@ -2993,7 +3000,7 @@ if (!function_exists('pm_render_budget_expense_report_table')) {
 								$rawLower = strtolower($withdrawRawStatus);
 								if ($rawLower === 'approved') {
 									$statusCls = 'is-approved';
-								} elseif ($rawLower === 'cancelled') {
+								} elseif ($rawLower === 'cancelled' || $rawLower === 'canceled' || $rawLower === 'deleted') {
 									$statusCls = 'is-cancelled';
 								} elseif ($rawLower === 'pending_handoff' || $withdrawReconcile === 'pending_handoff') {
 									$statusCls = 'is-handoff';
@@ -3061,7 +3068,13 @@ if (!function_exists('pm_render_budget_expense_report_table')) {
 												<i class="fa fa-trash-alt mr-1"></i> ลบ
 											</button>
 										<?php elseif ($lineId > 0 && trim((string)($ln['doc_status'] ?? '')) === 'confirmed'): ?>
-											<span class="pm-ber-confirmed-badge"><i class="fa fa-check-circle"></i> ยืนยันแล้ว</span>
+											<?php if ($rawLower === 'deleted'): ?>
+												<span class="pm-ber-confirmed-badge" style="background:#fee2e2;color:#b91c1c;border-color:#fca5a5;"><i class="fa fa-trash-alt"></i> ลบรายการ</span>
+											<?php elseif ($rawLower === 'cancelled' || $rawLower === 'canceled'): ?>
+												<span class="pm-ber-confirmed-badge" style="background:#fee2e2;color:#b91c1c;border-color:#fca5a5;"><i class="fa fa-times-circle"></i> ยกเลิกรายการ</span>
+											<?php else: ?>
+												<span class="pm-ber-confirmed-badge"><i class="fa fa-check-circle"></i> ยืนยันแล้ว</span>
+											<?php endif ?>
 										<?php endif ?>
 									</div>
 								</td>
@@ -28728,7 +28741,7 @@ if ($op === 'add_project') {
 			});
 
 			$(document).on('click', '[data-action="budget-items"]', function(e){
-				if (isSubmittedNow() && !window.PM_ADMIN_EDIT_ACTIVITY_BUDGET) { e.preventDefault(); return; }
+				if (isSubmittedNow() && !window.PM_PLAN_ADMIN && !window.PM_ADMIN_EDIT_ACTIVITY_BUDGET) { e.preventDefault(); return; }
 				e.preventDefault();
 				var aid = parseInt($(this).attr('data-activity-id') || '0', 10);
 				var nextNo = parseInt($(this).attr('data-next-no') || '1', 10);
@@ -28740,7 +28753,7 @@ if ($op === 'add_project') {
 			});
 
 			$(document).on('click', '[data-action="budget-item-edit"]', function(e){
-				if (isSubmittedNow() && !window.PM_ADMIN_EDIT_ACTIVITY_BUDGET) { e.preventDefault(); return; }
+				if (isSubmittedNow() && !window.PM_PLAN_ADMIN && !window.PM_ADMIN_EDIT_ACTIVITY_BUDGET) { e.preventDefault(); return; }
 				e.preventDefault();
 				var raw = $(this).attr('data-item') || '{}';
 				var it = {};
@@ -28770,7 +28783,7 @@ if ($op === 'add_project') {
 			});
 
 			$(document).on('click', '[data-action="budget-item-del"]', function(e){
-				if (isSubmittedNow()) { e.preventDefault(); return; }
+				if (isSubmittedNow() && !window.PM_PLAN_ADMIN && !window.PM_ADMIN_EDIT_ACTIVITY_BUDGET) { e.preventDefault(); return; }
 				e.preventDefault();
 				var id = parseInt($(this).attr('data-id') || '0', 10);
 				var aid = parseInt($(this).attr('data-activity-id') || '0', 10);
@@ -33828,7 +33841,11 @@ if ($pm_sort_key !== '' && !empty($project_list_filtered)) {
 $include_ap_name_by_id = [];
 $include_side_name_by_id = [];
 if ($is_unit_admin) {
-	if (function_exists('getAPList')) {
+	if (function_exists('pm_get_set_name_map_by_id')) {
+		$include_ap_name_by_id = pm_get_set_name_map_by_id($db_KPI, 'set_ap');
+		$include_side_name_by_id = pm_get_set_name_map_by_id($db_KPI, 'set_side');
+	}
+	if (empty($include_ap_name_by_id) && function_exists('getAPList')) {
 		$__apList = getAPList($db_KPI);
 		if (is_array($__apList)) {
 		foreach ($__apList as $__aprow) {
@@ -33839,7 +33856,7 @@ if ($is_unit_admin) {
 		}
 		}
 	}
-	if (function_exists('getSideList')) {
+	if (empty($include_side_name_by_id) && function_exists('getSideList')) {
 		$__sideList = getSideList($db_KPI);
 		if (is_array($__sideList)) {
 		foreach ($__sideList as $__sdrow) {

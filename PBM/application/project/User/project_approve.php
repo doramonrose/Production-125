@@ -8741,6 +8741,7 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 			items.forEach(function(it){
 				var code = String(it.code_pre_project || it.code || '');
 				var name = String(it.name_project || it.name || '');
+				var returnNote = String(it.return_cert_note || '').trim();
 				var fixNote = String(it.fix_note || '').trim();
 				var fixSt = String(it.fix_status || '');
 				var fixAt = String(it.fix_at || '');
@@ -8751,6 +8752,9 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 				html += '<div class="mb-2 pb-2 border-bottom">'
 					+ '<div class="font-weight-bold">' + $('<div/>').text((code ? code + ' — ' : '') + (name || ('โครงการ #' + (it.project_id || '')))).html() + '</div>'
 					+ '<div class="small ' + stCls + '">' + stLabel + (fixAt ? (' · ' + fixAt) : '') + '</div>';
+				if (returnNote) {
+					html += '<div class="mt-1 text-90 text-danger" style="white-space:pre-wrap;">ความเห็นผู้ตีกลับ: ' + $('<div/>').text(returnNote).html() + '</div>';
+				}
 				if (fixNote) {
 					html += '<div class="mt-1 text-90" style="white-space:pre-wrap;">ชี้แจง: ' + $('<div/>').text(fixNote).html() + '</div>';
 				} else {
