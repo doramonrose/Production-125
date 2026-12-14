@@ -143,36 +143,26 @@ if (!function_exists('pm_report_resolve_selected_columns')) {
 	}
 }
 
-if (!function_exists('pm_report_status_label')) {
-	function pm_report_status_label($status_project, $notify_result = ''): string
+if (!function_exists('pm_report_resolve_unit_name')) {
+	/** ชื่อหน่วยงานจาก map (รองรับ resolve id/code แบบเดียวกับหน้าโครงการ) */
+	function pm_report_resolve_unit_name($db_Project, array $unitNames, string $codeUnit): string
 	{
-		$st = trim((string)$status_project);
-		$nr = trim((string)$notify_result);
-		if ($st === '0') {
-			return 'ร่าง';
+		$codeUnit = trim($codeUnit);
+		if ($codeUnit === '') {
+			return '';
 		}
-		if ($st === '1') {
-			return 'ส่งร่างโครงการ';
+		if (isset($unitNames[$codeUnit]) && trim((string)$unitNames[$codeUnit]) !== '') {
+			$nm = trim((string)$unitNames[$codeUnit]);
+		} else {
+			$resolved = function_exists('planResolvePreProjectCodeUnit')
+				? planResolvePreProjectCodeUnit($db_Project, $codeUnit)
+				: $codeUnit;
+			$nm = trim((string)($unitNames[$resolved] ?? ''));
 		}
-		if ($st === '2') {
-			return 'รอบรรจุโครงการ';
+		if ($nm !== '' && preg_match('/^\d+\s*[—\-–]\s*(.+)$/u', $nm, $m)) {
+			$nm = trim((string)$m[1]);
 		}
-		if ($st === '3') {
-			return 'นำเข้าที่ประชุม';
-		}
-		if ($st === '4') {
-			if ($nr !== '') {
-				return $nr;
-			}
-			return 'รอแจ้งผล';
-		}
-		if ($st === '8') {
-			return 'ตีกลับให้แก้ไข';
-		}
-		if ($st === '9') {
-			return 'ไม่อนุมัติ';
-		}
-		return $st !== '' ? $st : '-';
+		return $nm;
 	}
 }
 
@@ -351,15 +341,40 @@ if (!function_exists('pm_report_build_dataset')) {
 		}
 		$staffNames = pm_report_load_staff_name_map($db_person, $staffIds);
 
-		$unitNames = [];
-		$uq = @mysqli_query($db_Project, "SELECT id, name FROM set_unit WHERE status!='99'");
-		while ($uq && ($ur = mysqli_fetch_assoc($uq))) {
-			$unitNames[(string)(int)($ur['id'] ?? 0)] = trim((string)($ur['name'] ?? ''));
+		// ชื่อหน่วยงาน: ใช้ map เดียวกับหน้าโครงการ (set_unit)
+		$unitNames = function_exists('pm_build_project_unit_names_map')
+			? pm_build_project_unit_names_map($db_Project, $db_person)
+			: [];
+		if (!is_array($unitNames) || !$unitNames) {
+			$uq = @mysqli_query($db_Project, "SELECT id, code, name FROM set_unit WHERE status!='99'");
+			while ($uq && ($ur = mysqli_fetch_assoc($uq))) {
+				$nm = trim((string)($ur['name'] ?? ''));
+				$id = trim((string)($ur['id'] ?? ''));
+				$code = trim((string)($ur['code'] ?? ''));
+				if ($nm === '') {
+					continue;
+				}
+				if ($id !== '') {
+					$unitNames[$id] = $nm;
+				}
+				if ($code !== '' && !isset($unitNames[$code])) {
+					$unitNames[$code] = $nm;
+				}
+			}
 		}
 
+		// หน่วยงานหลัก = pre_project.code_unit (1 หน่วย)
+		// หน่วยงานร่วม = project_department (ในหน้าจัดการโครงการบันทึก co-unit เป็น level=1; รองรับ level=2 ของฟอร์มเก่า)
 		$deptMain = [];
 		$deptJoint = [];
 		if ($needAny(['dept_main', 'dept_joint'])) {
+			foreach ($projects as $pid => $p) {
+				$mainCode = trim((string)($p['code_unit'] ?? ''));
+				$mainName = pm_report_resolve_unit_name($db_Project, $unitNames, $mainCode);
+				if ($mainName !== '') {
+					$deptMain[$pid] = $mainName;
+				}
+			}
 			$dq = @mysqli_query(
 				$db_Project,
 				"SELECT project_id, department_project, level
@@ -370,15 +385,57 @@ if (!function_exists('pm_report_build_dataset')) {
 			while ($dq && ($dr = mysqli_fetch_assoc($dq))) {
 				$pid = (int)($dr['project_id'] ?? 0);
 				$uid = trim((string)($dr['department_project'] ?? ''));
-				$lv = trim((string)($dr['level'] ?? '1'));
-				$name = $unitNames[$uid] ?? $uid;
-				if ($pid <= 0 || $name === '') {
+				if ($pid <= 0 || $uid === '') {
 					continue;
 				}
-				if ($lv === '1' || $lv === '') {
-					$deptMain[$pid][] = $name;
-				} else {
-					$deptJoint[$pid][] = $name;
+				$name = pm_report_resolve_unit_name($db_Project, $unitNames, $uid);
+				if ($name === '') {
+					continue;
+				}
+				// ไม่ซ้ำกับหน่วยงานหลัก
+				$mainName = (string)($deptMain[$pid] ?? '');
+				if ($mainName !== '' && $name === $mainName) {
+					continue;
+				}
+				$deptJoint[$pid][] = $name;
+			}
+		}
+
+		// สถานะแบบหน้าโครงการทั้งหมด (ชั้น A/B) — โหลด extra แบบ batch
+		$abCancelMaps = ['cancelled' => [], 'pending' => []];
+		$abChgPending = [];
+		$abChgUnapplied = [];
+		$abRrRejected = [];
+		if (!empty($need['status_project'])) {
+			if (function_exists('pm_load_cancel_status_maps')) {
+				$abCancelMaps = pm_load_cancel_status_maps($db_Project, $pids);
+			}
+			if (function_exists('pm_load_pending_change_project_ids')) {
+				$abChgPending = pm_load_pending_change_project_ids($db_Project, $pids);
+			}
+			if (function_exists('pm_load_unapplied_change_project_ids')) {
+				$abChgUnapplied = pm_load_unapplied_change_project_ids($db_Project, $pids);
+			}
+			$rrPending = [];
+			foreach ($projects as $pid => $p) {
+				$sub = trim((string)($p['result_report_submitted_at'] ?? ''));
+				$done = trim((string)($p['result_report_completed_at'] ?? ''));
+				if ($sub !== '' && $done === '') {
+					$rrPending[] = (int)$pid;
+				}
+			}
+			if ($rrPending) {
+				$rrIn = implode(',', array_values(array_unique($rrPending)));
+				$qRr = @mysqli_query(
+					$db_Project,
+					"SELECT DISTINCT project_id FROM project_result_report_certifier_decision
+					 WHERE project_id IN ($rrIn) AND decision='rejected'"
+				);
+				while ($qRr && ($rr = mysqli_fetch_assoc($qRr))) {
+					$rid = (int)($rr['project_id'] ?? 0);
+					if ($rid > 0) {
+						$abRrRejected[$rid] = true;
+					}
 				}
 			}
 		}
@@ -716,7 +773,27 @@ if (!function_exists('pm_report_build_dataset')) {
 				if ($src === 'year_project') {
 					$val = (string)($p['year_project'] ?? '');
 				} elseif ($src === 'status_project') {
-					$val = pm_report_status_label($p['status_project'] ?? '', $p['notify_result'] ?? '');
+					if (function_exists('pm_resolve_ab_status')) {
+						$ab = pm_resolve_ab_status($p, [
+							'db' => $db_Project,
+							'user_fix_note' => trim((string)($p['user_fix_note'] ?? '')),
+							'operate_reply_note' => trim((string)($p['operate_submitter_reply_note'] ?? '')),
+							'report_submitted_at' => trim((string)($p['result_report_submitted_at'] ?? '')),
+							'report_completed_at' => trim((string)($p['result_report_completed_at'] ?? '')),
+							'report_plan_closed_at' => trim((string)($p['result_report_plan_closed_at'] ?? '')),
+							'report_rejected' => !empty($abRrRejected[$pid]),
+							'cancelled' => !empty($abCancelMaps['cancelled'][$pid]),
+							'cancel_pending' => !empty($abCancelMaps['pending'][$pid]),
+							'change_pending' => !empty($abChgPending[$pid]),
+							'change_wait_apply' => !empty($abChgUnapplied[$pid]),
+						]);
+						$val = trim((string)($ab['label'] ?? ''));
+					} else {
+						$val = trim((string)($p['notify_result'] ?? ''));
+						if ($val === '') {
+							$val = trim((string)($p['status_project'] ?? ''));
+						}
+					}
 				} elseif ($src === 'code_pre_project') {
 					$val = trim((string)($p['code_pre_project'] ?? ''));
 				} elseif ($src === 'name_project') {
@@ -730,11 +807,7 @@ if (!function_exists('pm_report_build_dataset')) {
 				} elseif ($src === 'project_person') {
 					$val = $fmtNames($persons[$pid] ?? []);
 				} elseif ($src === 'dept_main') {
-					$val = pm_report_join_unique($deptMain[$pid] ?? []);
-					if ($val === '') {
-						$uid = trim((string)($p['code_unit'] ?? ''));
-						$val = $unitNames[$uid] ?? '';
-					}
+					$val = (string)($deptMain[$pid] ?? '');
 				} elseif ($src === 'dept_joint') {
 					$val = pm_report_join_unique($deptJoint[$pid] ?? []);
 				} elseif ($src === 'nature') {
