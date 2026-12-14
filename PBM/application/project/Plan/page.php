@@ -43,13 +43,13 @@ if ($row = mysqli_fetch_array($result)) {
 	if ($op === '' && isset($_GET['cp'])) {
 		$op = trim((string) $_GET['cp']);
 	}
-	$allowed_pages = ['dashboard', 'exec_dashboard', 'setting', 'pre_project', 'project', 'tools', 'project_all', 'project_manage', 'project_approve', 'project_deleted'];
+	$allowed_pages = ['dashboard', 'exec_dashboard', 'setting', 'pre_project', 'project', 'tools', 'project_all', 'project_manage', 'project_approve', 'project_deleted', 'project_report'];
 	if ($page === '' || !in_array($page, $allowed_pages, true)) {
 		$page = 'dashboard';
 	}
-	$pm_page_wide = in_array($page, ['project_manage', 'project_approve', 'project_all', 'project_follow', 'project_deleted'], true);
+	$pm_page_wide = in_array($page, ['project_manage', 'project_approve', 'project_all', 'project_follow', 'project_deleted', 'project_report'], true);
 	// Plan = Admin owner system: ใช้กับหน้าโครงการ (รวม AJAX op=render_* ที่ยิงกลับมาที่ page.php)
-	if (in_array($page, ['project_all', 'project_manage', 'project_approve', 'project_follow', 'project_deleted'], true)) {
+	if (in_array($page, ['project_all', 'project_manage', 'project_approve', 'project_follow', 'project_deleted', 'project_report'], true)) {
 		if (!defined('PLAN_ADMIN')) define('PLAN_ADMIN', true);
 	}
 
@@ -178,6 +178,9 @@ if ($row = mysqli_fetch_array($result)) {
 	}
 	if ($page == "project_follow") {
 		$page_name = pm_page_crumb('ติดตาม');
+	}
+	if ($page == "project_report") {
+		$page_name = pm_page_crumb('รายงาน');
 	}
 	//echo "$page";
 
@@ -791,6 +794,17 @@ if ($row = mysqli_fetch_array($result)) {
 											<i class="nav-icon fa fa-trash-alt"></i>
 											<span class="nav-text fadeable">
 												<span>โครงการที่ถูกลบ</span>
+											</span>
+										</a>
+										<b class="sub-arrow"></b>
+									</li>
+									<li class="nav-item pm-nav-child <?php if ($page == 'project_report') {
+															echo "active";
+														} ?>">
+										<a href="?page=project_report" class="nav-link">
+											<i class="nav-icon fa fa-file-alt"></i>
+											<span class="nav-text fadeable">
+												<span>รายงาน</span>
 											</span>
 										</a>
 										<b class="sub-arrow"></b>
