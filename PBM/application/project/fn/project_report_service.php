@@ -528,38 +528,30 @@ if (!function_exists('pm_report_build_dataset')) {
 			}
 		}
 
+		// แหล่งงบประมาณ: ข้อความลำดับชั้นเหมือนหน้าโครงการ
+		// ตัวอย่าง: งบประมาณเงินรายได้ปี 2570/แผนงาน.../... (500,000.00)
 		$budgetSources = [];
 		if (!empty($need['budget_source'])) {
-			$bsq = @mysqli_query(
-				$db_Project,
-				"SELECT project_id, code_budget, budget_other, budget_amount
-				 FROM project_budget
-				 WHERE status!='99' AND project_id IN ($pidIn)
-				 ORDER BY id ASC"
-			);
-			while ($bsq && ($bsr = mysqli_fetch_assoc($bsq))) {
-				$pid = (int)($bsr['project_id'] ?? 0);
-				$code = trim((string)($bsr['code_budget'] ?? ''));
-				$other = trim((string)($bsr['budget_other'] ?? ''));
-				$amt = (float)($bsr['budget_amount'] ?? 0);
-				$label = $other !== '' ? $other : $code;
-				if ($label === '' || $label === '99') {
+			foreach ($pids as $pid) {
+				$rowsBs = function_exists('pm_project_budget_source_rows')
+					? pm_project_budget_source_rows($db_Project, (int)$pid)
+					: [];
+				if (!is_array($rowsBs) || !$rowsBs) {
 					continue;
 				}
-				if (function_exists('getBudget') || function_exists('pm_get_budget_source_by_id')) {
-					// ใช้ชื่อจากแหล่งงบถ้ามี
-					if ($code !== '' && $code !== '99' && function_exists('getBudget')) {
-						$brow = getBudget($db_Project, $code);
-						$bn = trim((string)($brow['name'] ?? $brow['budget_source_name'] ?? ''));
-						if ($bn !== '') {
-							$label = $bn;
-						}
+				foreach ($rowsBs as $bsr) {
+					if (!is_array($bsr)) {
+						continue;
 					}
+					$label = trim((string)($bsr['label'] ?? ''));
+					if ($label === '' || $label === '-' || $label === '99') {
+						continue;
+					}
+					if (array_key_exists('amount', $bsr) && $bsr['amount'] !== null && $bsr['amount'] !== '') {
+						$label .= ' (' . number_format((float)$bsr['amount'], 2) . ')';
+					}
+					$budgetSources[(int)$pid][] = $label;
 				}
-				if ($amt > 0) {
-					$label .= ' (' . number_format($amt, 2) . ')';
-				}
-				$budgetSources[$pid][] = $label;
 			}
 		}
 
