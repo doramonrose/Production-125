@@ -184,7 +184,7 @@ if ($staff_id > 0 && $db_Project) {
 			ON c.request_id = ir.id AND c.staff_id = '" . $sidEsc . "'
 		INNER JOIN project_include_request_item i ON i.request_id = ir.id
 		INNER JOIN pre_project p ON p.id = i.project_id AND p.status = '1' AND p.year_project = '" . $yearsEsc . "'
-		WHERE (ir.status IS NULL OR ir.status <> 'rejected')
+		WHERE (ir.status IS NULL OR ir.status NOT IN ('rejected', 'cancelled', 'superseded'))
 		  AND NOT EXISTS (
 			SELECT 1 FROM project_include_request_certifier_decision d
 			WHERE d.request_id = ir.id AND d.decision = 'rejected'

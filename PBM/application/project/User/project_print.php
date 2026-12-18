@@ -125,8 +125,11 @@ if ($project_id <= 0) {
 }
 
 if (!$isPrintApiMode) {
-	if (!function_exists('staffCanViewPreProjectManageDetail')
-		|| !staffCanViewPreProjectManageDetail($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
+	$pmPrintCanView = (function_exists('staffCanViewPreProjectManageDetail')
+			&& staffCanViewPreProjectManageDetail($db_Project, $project_id, $sid, $staff_code, $unit_code))
+		|| (function_exists('pm_staff_can_view_all_projects_readonly')
+			&& pm_staff_can_view_all_projects_readonly($db_Project, $sid, $staff_code, $unit_code));
+	if (!$pmPrintCanView) {
 		http_response_code(403);
 		echo '<!DOCTYPE html><html lang="th"><head><meta charset="utf-8"><title>พิมพ์โครงการ</title></head><body><p>ไม่มีสิทธิ์เข้าถึงโครงการนี้</p></body></html>';
 		exit;

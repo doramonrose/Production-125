@@ -324,6 +324,10 @@ try {
         if (empty($res['replayed']) && !empty($res['affected_staff'])) {
             pm_portal_notify_staff_changed($res['affected_staff'], true);
         }
+        if (empty($res['replayed'])) {
+            require_once dirname(__DIR__, 2) . '/fn/pm_notify.php';
+            pm_turn_watch_schedule($db_Project, $db_person);
+        }
 
         $sendOk($res['body']);
     }

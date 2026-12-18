@@ -674,6 +674,21 @@ if ($pm_appr_route_op === 'get_request_detail') {
 		&& $admin_fix_sent_at === ''
 		&& !empty($returned_items)
 		&& ($is_submitter_detail || $is_unit_admin_detail);
+	$superseded_by = null;
+	if ($reqStatusForModal === 'superseded') {
+		$superseded_by = 0;
+		$qSup = @mysqli_query(
+			$db_Project,
+			"SELECT meta_json FROM project_include_request_action_log
+			 WHERE request_id='" . (int)$request_id . "' AND action_type='superseded'
+			 ORDER BY id DESC LIMIT 1"
+		);
+		$supRow = $qSup ? mysqli_fetch_assoc($qSup) : null;
+		$supMeta = $supRow ? json_decode((string)($supRow['meta_json'] ?? ''), true) : null;
+		if (is_array($supMeta)) {
+			$superseded_by = (int)($supMeta['superseded_by'] ?? 0);
+		}
+	}
 	// ยังแก้ได้เฉพาะโครงการที่ถูกเลือกตีกลับและยังไม่ยืนยันคำชี้แจง
 	$hasEditableReturnedProjects = ($reqStatusForModal === 'rejected' && !empty($pending_return_ids));
 	$show_edit_all_projects = ($reqStatusForModal === 'rejected' && ($is_submitter_detail || $is_unit_admin_detail) && $hasEditableReturnedProjects);
@@ -942,6 +957,7 @@ if ($pm_appr_route_op === 'get_request_detail') {
 		'projects_for_return' => $all_projects_for_return,
 		'returned_items' => $returned_items,
 		'can_admin_send_fix' => $can_admin_send_fix,
+		'superseded_by' => $superseded_by,
 		'admin_fix_sent_at' => $admin_fix_sent_at,
 		'all_returned_confirmed' => $all_returned_confirmed,
 		'plan_unit_review' => [
@@ -1545,10 +1561,8 @@ if ($pm_appr_route_op === 'get_operate_project_detail') {
 		$request_status_operate = 'rejected_final';
 	}
 	$pm_operate_notify_txt = trim((string)($proj['notify_result'] ?? ''));
-	$pm_operate_can_edit_budget = !empty($pm_appr_is_plan_admin)
-		&& ((int)($proj['midyear_request'] ?? 0) === 1)
-		&& in_array($projStatusNow, ['1', '8'], true)
-		&& !($pm_operate_notify_txt !== '' && preg_match('/ไม่ผ่าน/u', $pm_operate_notify_txt));
+	// แหล่งงบกรอกที่ส่วนที่ 8 ของหน้าโครงการเท่านั้น
+	$pm_operate_can_edit_budget = false;
 	$pm_operate_budget_opts = [];
 	if ($pm_operate_can_edit_budget && function_exists('pm_plan_budget_source_choices')) {
 		foreach (pm_plan_budget_source_choices($db_Project) as $__bopt) {
@@ -2541,6 +2555,13 @@ if ($pm_appr_route_op === 'get_change_request_detail') {
 $op = isset($_GET['op']) ? trim((string)$_GET['op']) : '';
 if ($op === '' && isset($_POST['op'])) {
 	$op = trim((string)$_POST['op']);
+}
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $op !== '') {
+	require_once __DIR__ . '/../fn/pm_notify.php';
+	pm_notify_bind_db($db_Project ?? null, $db_person ?? null);
+	if (pm_turn_watch_op_matches($op)) {
+		pm_turn_watch_schedule();
+	}
 }
 if ($op !== '') {
 	$action = '';
@@ -4888,6 +4909,9 @@ if ((int)$sid > 0) {
 			$__myHasDecision = $__chainDecided($__certRaw, $__decOpBySo, (int)$sid)
 				|| ($__apprRawInbox !== '' && $__chainDecided($__apprRawInbox, $__apprDecInbox, (int)$sid));
 		}
+		if (!$__myNeedsAction && !empty($__isPlanFollowInbox)) {
+			$__myHasDecision = true;
+		}
 		$__myActed = (!$__myNeedsAction && $__myHasDecision) ? 1 : 0;
 		$__nm = trim((string)($__pr['name_project'] ?? ''));
 		$__subject = 'ขอดำเนินการโครงการ ' . ($__nm !== '' ? $__nm : '…');
@@ -4914,6 +4938,7 @@ if ((int)$sid > 0) {
 			'is_submitter' => !empty($__isOperateSubmitter) ? 1 : 0,
 			'is_reviewer' => (!empty($__isOperateReviewer) || !empty($__isOperateApprover) || !empty($__isPlanPickInbox) || !empty($__isPlanFollowInbox)) ? 1 : 0,
 			'my_acted' => $__myActed,
+			'my_turn' => $__myNeedsAction ? 1 : 0,
 			'is_resubmitted' => ($__replyNoteInbox !== '' && $__status_group === 'pending') ? 1 : 0,
 		];
 	}
@@ -5065,6 +5090,17 @@ if ((int)$sid > 0 && function_exists('ensureProjectResultReportSchema')) {
 			$__status_icon = 'fa-undo';
 			$__status_group = 'returned';
 		}
+		$__repMyTurn = false;
+		if ($__isReviewer && $__completedAt === '' && function_exists('pm_appr_json_chain_user_turn')) {
+			$__repMyTurn = pm_appr_json_chain_user_turn($__certRaw, $__decRepBySo, (int)$sid);
+		}
+		if ($__isPlanReportReviewer) {
+			$__repMyTurn = true;
+		}
+		$__repMyActed = !$__repMyTurn && (
+			($__isReviewer && function_exists('pm_appr_json_chain_user_decided') && pm_appr_json_chain_user_decided($__certRaw, $__decRepBySo, (int)$sid))
+			|| ($pm_appr_is_plan_admin && $__planClosedAtInbox !== '')
+		);
 		$__nm = trim((string)($__pr['name_project'] ?? ''));
 		$__subject = 'รายงานผลโครงการ ' . ($__nm !== '' ? $__nm : '…');
 		if ($__unit_name !== '' && $__unit_name !== '-') {
@@ -5087,6 +5123,8 @@ if ((int)$sid > 0 && function_exists('ensureProjectResultReportSchema')) {
 			'objective_key' => ($__isReviewer || $__isPlanReportReviewer) ? 'review' : 'propose',
 			'is_submitter' => $__isReportSubmitter ? 1 : 0,
 			'is_reviewer' => ($__isReviewer || $__isPlanReportReviewer) ? 1 : 0,
+			'my_turn' => $__repMyTurn ? 1 : 0,
+			'my_acted' => $__repMyActed ? 1 : 0,
 		];
 	}
 }
@@ -5192,6 +5230,33 @@ if ((int)$sid > 0) {
 			$__status_txt = 'รออนุมัติเปลี่ยนแปลง';
 			$__status_icon = 'fa-hourglass-half';
 		}
+		$__chgCertDec = [];
+		$__chgApprDec = [];
+		if (($__isCert || $__isAppr) && function_exists('pm_appr_dec_map_by_so')) {
+			$__chgCertDec = pm_appr_dec_map_by_so(
+				$db_Project,
+				"SELECT sort_order, decision FROM project_change_certifier_decision WHERE request_id='" . (int)$__rid . "'"
+			);
+			$__chgApprDec = pm_appr_dec_map_by_so(
+				$db_Project,
+				"SELECT sort_order, decision FROM project_change_approver_decision WHERE request_id='" . (int)$__rid . "'"
+			);
+		}
+		$__chgMyTurn = $__isPlanPick || $__isPlanApply;
+		if (!$__chgMyTurn && function_exists('pm_appr_json_chain_user_turn')) {
+			if ($__isCert && $__reqSt === 'pending'
+				&& pm_appr_json_chain_user_turn($__cr['certifiers_json'] ?? '', $__chgCertDec, (int)$sid)) {
+				$__chgMyTurn = true;
+			} elseif ($__isAppr && $__reqSt === 'pending_approve'
+				&& pm_appr_json_chain_user_turn($__cr['approvers_json'] ?? '', $__chgApprDec, (int)$sid)) {
+				$__chgMyTurn = true;
+			}
+		}
+		$__chgMyActed = !$__chgMyTurn && (
+			($__isCert && function_exists('pm_appr_json_chain_user_decided') && pm_appr_json_chain_user_decided($__cr['certifiers_json'] ?? '', $__chgCertDec, (int)$sid))
+			|| ($__isAppr && function_exists('pm_appr_json_chain_user_decided') && pm_appr_json_chain_user_decided($__cr['approvers_json'] ?? '', $__chgApprDec, (int)$sid))
+			|| $__isPlanFollow
+		);
 		$plan_change_projects[] = [
 			'id' => $__pid,
 			'request_id' => $__rid,
@@ -5210,6 +5275,8 @@ if ((int)$sid > 0) {
 			'objective_key' => $__obj,
 			'is_submitter' => !empty($__isSubmitter) ? 1 : 0,
 			'is_reviewer' => (!empty($__isCert) || !empty($__isAppr) || !empty($__isPlanPick) || !empty($__isPlanApply) || !empty($__isPlanFollow)) ? 1 : 0,
+			'my_turn' => $__chgMyTurn ? 1 : 0,
+			'my_acted' => $__chgMyActed ? 1 : 0,
 		];
 	}
 }
@@ -5296,6 +5363,8 @@ if ((int)$sid > 0) {
 			'objective_key' => $__obj,
 			'is_submitter' => !empty($__isSubmitter) ? 1 : 0,
 			'is_reviewer' => !empty($__isPlan) ? 1 : 0,
+			'my_turn' => (!empty($__isPlan) && $__reqSt === 'pending') ? 1 : 0,
+			'my_acted' => (!empty($__isPlan) && in_array($__reqSt, ['approved', 'rejected'], true)) ? 1 : 0,
 		];
 	}
 }
@@ -5360,6 +5429,8 @@ if ($pm_appr_is_plan_admin) {
 				'status_group' => 'pending',
 				'is_submitter' => 0,
 				'is_reviewer' => 1,
+				'my_turn' => 1,
+				'my_acted' => 0,
 			];
 		}
 	}
@@ -7563,6 +7634,48 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 									}
 								}
 
+								$inc_prev_ok = true;
+								if ($mySortOrder > 0 && isset($certByReq[$request_id]) && is_array($certByReq[$request_id])) {
+									foreach ($certByReq[$request_id] as $__so => $__c) {
+										if ((int)$__so >= $mySortOrder) {
+											continue;
+										}
+										if ((string)($decByReq[$request_id][(int)$__so]['decision'] ?? '') !== 'approved') {
+											$inc_prev_ok = false;
+											break;
+										}
+									}
+								}
+								$inc_my_turn = false;
+								if ($mySortOrder > 0 && $inc_prev_ok) {
+									if (!$is_request_rejected && $myDecision === '') {
+										$inc_my_turn = true;
+									} elseif ($is_request_rejected && $myDecision === 'rejected'
+										&& ($admin_fix_sent_row !== '' || $submitter_reply_note_row !== '')) {
+										$inc_my_turn = true;
+									}
+								}
+								if ($pm_appr_is_plan_admin && !$is_request_rejected && trim((string)($row['plan_unit_decision'] ?? '')) === '') {
+									$inc_my_turn = true;
+								}
+								if (!$inc_my_turn && ($is_submitter || $is_unit_admin_scope) && $is_request_rejected
+									&& $admin_fix_sent_row === '' && !$has_pending_return_row
+									&& function_exists('pm_include_all_returned_fixes_confirmed')
+									&& pm_include_all_returned_fixes_confirmed($db_Project, $request_id)) {
+									$inc_my_turn = true;
+								}
+								$inc_my_acted = !$inc_my_turn && (
+									($mySortOrder > 0 && in_array($myDecision, ['approved', 'rejected'], true))
+									|| ($pm_appr_is_plan_admin && trim((string)($row['plan_unit_decision'] ?? '')) !== '')
+								);
+								if ($request_status === 'superseded') {
+									$status_group = 'done';
+									$status_txt = 'ปิดคำขอ (ส่งคำขอใหม่แทนแล้ว)';
+									$status_mod = 'done';
+									$status_icon = 'fa-share';
+									$inc_my_turn = false;
+									$inc_my_acted = true;
+								}
 								$sender_id = (int)($row['submitter_staff_id'] ?? 0);
 								$sender_name = $getStaffNameById($sender_id);
 								$date_txt = $fmtThaiShort($created_at);
@@ -7579,7 +7692,8 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 								$row_is_sub = $is_submitter ? '1' : '0';
 								$row_is_rev = ($is_reviewer || $is_unit_admin_scope || !empty($pm_appr_is_plan_admin)) ? '1' : '0';
 								$inbox_ref = 'include:' . (int)$request_id;
-								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'include', $inbox_ref, $row_is_rev, $row_is_sub, $status_group)) ? '1' : '0';
+								$row_my_turn = $inc_my_turn ? '1' : '0';
+								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'include', $inbox_ref, $row_my_turn, $row_is_sub, $row_my_turn === '1' ? 'pending' : $status_group)) ? '1' : '0';
 								$pm_appr_row_no++;
 							?>
 							<tr
@@ -7587,6 +7701,8 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 								data-flow="include"
 								data-is-submitter="<?php echo $row_is_sub; ?>"
 								data-is-reviewer="<?php echo $row_is_rev; ?>"
+								data-my-turn="<?php echo $row_my_turn; ?>"
+								data-my-acted="<?php echo $inc_my_acted ? '1' : '0'; ?>"
 								data-inbox-ref="<?php echo htmlspecialchars($inbox_ref, ENT_QUOTES, 'UTF-8'); ?>"
 								data-unread="<?php echo $row_unread; ?>"
 								data-search="<?php echo htmlspecialchars($search_text, ENT_QUOTES, 'UTF-8'); ?>"
@@ -7696,13 +7812,15 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 								$row_is_sub = !empty($pr['is_submitter']) ? '1' : '0';
 								$row_is_rev = !empty($pr['is_reviewer']) ? '1' : '0';
 								$inbox_ref = 'operate:' . (int)($pr['id'] ?? 0);
-								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'operate', $inbox_ref, $row_is_rev, $row_is_sub, $__status_group)) ? '1' : '0';
+								$row_my_turn = !empty($pr['my_turn']) ? '1' : '0';
+								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'operate', $inbox_ref, $row_my_turn, $row_is_sub, $row_my_turn === '1' ? 'pending' : $__status_group)) ? '1' : '0';
 								$pm_appr_row_no++;
 							?>
 							<tr data-approve-row="1"
 								data-flow="operate"
 								data-is-submitter="<?php echo $row_is_sub; ?>"
 								data-is-reviewer="<?php echo $row_is_rev; ?>"
+								data-my-turn="<?php echo $row_my_turn; ?>"
 								data-my-acted="<?php echo !empty($pr['my_acted']) ? '1' : '0'; ?>"
 								data-inbox-ref="<?php echo htmlspecialchars($inbox_ref, ENT_QUOTES, 'UTF-8'); ?>"
 								data-unread="<?php echo $row_unread; ?>"
@@ -7793,13 +7911,16 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 								$row_is_sub = !empty($pr['is_submitter']) ? '1' : '0';
 								$row_is_rev = !empty($pr['is_reviewer']) ? '1' : '0';
 								$inbox_ref = 'change:' . (int)($pr['request_id'] ?? 0);
-								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'change', $inbox_ref, $row_is_rev, $row_is_sub, $__status_group)) ? '1' : '0';
+								$row_my_turn = !empty($pr['my_turn']) ? '1' : '0';
+								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'change', $inbox_ref, $row_my_turn, $row_is_sub, $row_my_turn === '1' ? 'pending' : $__status_group)) ? '1' : '0';
 								$pm_appr_row_no++;
 							?>
 							<tr data-approve-row="1"
 								data-flow="change"
 								data-is-submitter="<?php echo $row_is_sub; ?>"
 								data-is-reviewer="<?php echo $row_is_rev; ?>"
+								data-my-turn="<?php echo $row_my_turn; ?>"
+								data-my-acted="<?php echo !empty($pr['my_acted']) ? '1' : '0'; ?>"
 								data-inbox-ref="<?php echo htmlspecialchars($inbox_ref, ENT_QUOTES, 'UTF-8'); ?>"
 								data-unread="<?php echo $row_unread; ?>"
 								data-search="<?php echo htmlspecialchars($__search, ENT_QUOTES, 'UTF-8'); ?>"
@@ -7879,13 +8000,16 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 								$row_is_sub = !empty($pr['is_submitter']) ? '1' : '0';
 								$row_is_rev = !empty($pr['is_reviewer']) ? '1' : '0';
 								$inbox_ref = 'cancel:' . (int)($pr['request_id'] ?? 0);
-								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'change', $inbox_ref, $row_is_rev, $row_is_sub, $__status_group)) ? '1' : '0';
+								$row_my_turn = !empty($pr['my_turn']) ? '1' : '0';
+								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'change', $inbox_ref, $row_my_turn, $row_is_sub, $row_my_turn === '1' ? 'pending' : $__status_group)) ? '1' : '0';
 								$pm_appr_row_no++;
 							?>
 							<tr data-approve-row="1"
 								data-flow="change"
 								data-is-submitter="<?php echo $row_is_sub; ?>"
 								data-is-reviewer="<?php echo $row_is_rev; ?>"
+								data-my-turn="<?php echo $row_my_turn; ?>"
+								data-my-acted="<?php echo !empty($pr['my_acted']) ? '1' : '0'; ?>"
 								data-inbox-ref="<?php echo htmlspecialchars($inbox_ref, ENT_QUOTES, 'UTF-8'); ?>"
 								data-unread="<?php echo $row_unread; ?>"
 								data-search="<?php echo htmlspecialchars($__search, ENT_QUOTES, 'UTF-8'); ?>"
@@ -7960,13 +8084,16 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 								$row_is_sub = !empty($pr['is_submitter']) ? '1' : '0';
 								$row_is_rev = !empty($pr['is_reviewer']) ? '1' : '0';
 								$inbox_ref = 'report:' . (int)($pr['id'] ?? 0);
-								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'report', $inbox_ref, $row_is_rev, $row_is_sub, $__status_group)) ? '1' : '0';
+								$row_my_turn = !empty($pr['my_turn']) ? '1' : '0';
+								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'report', $inbox_ref, $row_my_turn, $row_is_sub, $row_my_turn === '1' ? 'pending' : $__status_group)) ? '1' : '0';
 								$pm_appr_row_no++;
 							?>
 							<tr data-approve-row="1"
 								data-flow="report"
 								data-is-submitter="<?php echo $row_is_sub; ?>"
 								data-is-reviewer="<?php echo $row_is_rev; ?>"
+								data-my-turn="<?php echo $row_my_turn; ?>"
+								data-my-acted="<?php echo !empty($pr['my_acted']) ? '1' : '0'; ?>"
 								data-inbox-ref="<?php echo htmlspecialchars($inbox_ref, ENT_QUOTES, 'UTF-8'); ?>"
 								data-unread="<?php echo $row_unread; ?>"
 								data-search="<?php echo htmlspecialchars($__search, ENT_QUOTES, 'UTF-8'); ?>"
@@ -8037,13 +8164,16 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 								$row_is_sub = !empty($pr['is_submitter']) ? '1' : '0';
 								$row_is_rev = !empty($pr['is_reviewer']) ? '1' : '0';
 								$inbox_ref = 'include-fix:' . (int)($pr['id'] ?? 0);
-								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'include', $inbox_ref, $row_is_rev, $row_is_sub, $__status_group)) ? '1' : '0';
+								$row_my_turn = !empty($pr['my_turn']) ? '1' : '0';
+								$row_unread = (function_exists('pm_approve_inbox_row_unread') && pm_approve_inbox_row_unread($pm_appr_read_set, 'include', $inbox_ref, $row_my_turn, $row_is_sub, $row_my_turn === '1' ? 'pending' : $__status_group)) ? '1' : '0';
 								$pm_appr_row_no++;
 							?>
 							<tr data-approve-row="1"
 								data-flow="include"
 								data-is-submitter="<?php echo $row_is_sub; ?>"
 								data-is-reviewer="<?php echo $row_is_rev; ?>"
+								data-my-turn="<?php echo $row_my_turn; ?>"
+								data-my-acted="<?php echo !empty($pr['my_acted']) ? '1' : '0'; ?>"
 								data-inbox-ref="<?php echo htmlspecialchars($inbox_ref, ENT_QUOTES, 'UTF-8'); ?>"
 								data-unread="<?php echo $row_unread; ?>"
 								data-search="<?php echo htmlspecialchars($__search, ENT_QUOTES, 'UTF-8'); ?>"
@@ -8240,6 +8370,7 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 					<small class="text-muted d-block mt-1">โครงการที่ถูกตีกลับยืนยันคำชี้แจงครบแล้ว — กดเพื่อส่งกลับให้ผู้รับรองพิจารณา</small>
 					<div id="mdAdminSendFixMsg" class="mt-2 small" style="display:none;"></div>
 				</div>
+				<div class="alert alert-secondary py-2 mb-3" id="mdSupersededWrap" style="display:none;"></div>
 				<div class="mb-3" id="mdReturnedFixHistoryWrap" style="display:none;">
 					<div class="font-weight-bold text-secondary mb-1"><i class="fa fa-history mr-1"></i> โครงการที่ถูกตีกลับ / คำชี้แจงการแก้ไข</div>
 					<div id="mdReturnedFixHistory" class="border rounded p-2 bg-light"></div>
@@ -8511,10 +8642,11 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 		var isSub = String($tr.attr('data-is-submitter') || '') === '1';
 		var isRev = String($tr.attr('data-is-reviewer') || '') === '1';
 		var myActed = String($tr.attr('data-my-acted') || '') === '1';
+		var myTurn = String($tr.attr('data-my-turn') || '') === '1';
 		var sg = String($tr.attr('data-status-group') || '');
 		if (tab === 'sent') return isSub;
-		if (tab === 'pending') return (isRev && sg === 'pending' && !myActed) || (isSub && sg === 'returned');
-		if (tab === 'done') return sg === 'done' || (isRev && (sg === 'returned' || sg === 'rejected' || myActed));
+		if (tab === 'pending') return myTurn || (isSub && sg === 'returned');
+		if (tab === 'done') return !myTurn && (myActed || sg === 'done');
 		return true;
 	}
 
@@ -8663,6 +8795,23 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 		updateSortButtons();
 	}
 
+	window.pmApprMarkRowActed = function(flow, refKey){
+		if (!tableOk || !flow || !refKey) return;
+		var $tr = $rows.filter(function(){
+			return String($(this).attr('data-inbox-ref') || '') === String(refKey);
+		});
+		if (!$tr.length || String($tr.attr('data-my-turn') || '') !== '1') return;
+		$tr.attr('data-my-turn', '0').attr('data-my-acted', '1').attr('data-unread', '0');
+		var dec = function($b){
+			if (!$b.length) return;
+			var n = Math.max(0, (parseInt($b.text(), 10) || 0) - 1);
+			$b.text(String(n)).toggleClass('is-hot', n > 0);
+		};
+		dec($('a.pm-appr-menu-link[href*="flow=' + flow + '"] .pm-appr-menu-badge').first());
+		dec($('.pm-appr-menu-total').first());
+		renderTable();
+	};
+
 	if (tableOk) {
 	$search.on('input', function(){ currentPage = 1; renderTable(); });
 	$statusFilter.on('change', function(){ currentPage = 1; renderTable(); });
@@ -8770,6 +8919,12 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 			$('#mdAdminSendFixMsg').hide().text('');
 		} else {
 			$('#mdAdminSendFixWrap').hide();
+		}
+		if (resp.superseded_by !== undefined && resp.superseded_by !== null) {
+			var supBy = parseInt(resp.superseded_by, 10) || 0;
+			$('#mdSupersededWrap').html('<i class="fa fa-share mr-1"></i> ปิดคำขอนี้แล้ว — โครงการทั้งหมดถูกส่งในคำขอใหม่' + (supBy > 0 ? (' (เลขที่ ' + supBy + ')') : '') + ' จึงไม่ต้องยืนยันการแก้ไขในคำขอนี้').show();
+		} else {
+			$('#mdSupersededWrap').hide().empty();
 		}
 	}
 	$(document).on('click', '#mdAdminSendFixBtn', function(e){
@@ -11470,6 +11625,13 @@ $getStaffNameById = function($staffId) use ($db_person, &$staffNameCache) {
 				return;
 			}
 			showAjaxMsg('ok', (r.msg && String(r.msg).trim()) ? r.msg : 'บันทึกสำเร็จ');
+			if (typeof window.pmApprMarkRowActed === 'function') {
+				var mkFlow = String(flowType || 'include');
+				var mkId = (mkFlow === 'operate' || mkFlow === 'report')
+					? parseInt(payload.project_id || '0', 10)
+					: parseInt(payload.change_request_id || payload.request_id || '0', 10);
+				if (mkId > 0) window.pmApprMarkRowActed(mkFlow, mkFlow + ':' + mkId);
+			}
 
 			// รีเฟรชข้อมูลลำดับใน modal ทันที เพื่อยืนยันว่า "ลงฐานข้อมูลแล้ว"
 			if (flowType === 'operate') {

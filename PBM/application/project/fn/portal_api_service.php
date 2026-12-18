@@ -1125,6 +1125,10 @@ if (!function_exists('pm_portal_build_include_bundle')) {
             $state = 'cancelled';
             $sourceState = ['code' => 'cancelled', 'label' => 'ยกเลิกคำขอ'];
             $currentStep = null;
+        } elseif ($st === 'superseded') {
+            $state = 'cancelled';
+            $sourceState = ['code' => 'superseded', 'label' => 'ปิดคำขอ (ส่งคำขอใหม่แทนแล้ว)'];
+            $currentStep = null;
         } elseif ($puDec === 'included') {
             $state = 'approved';
             $sourceState = ['code' => 'included', 'label' => 'บรรจุแผนแล้ว'];
@@ -1227,7 +1231,7 @@ if (!function_exists('pm_portal_build_include_bundle')) {
                         'assigned_at' => pm_portal_to_rfc3339($isPendingRecheck && $replyAt !== '' ? $replyAt : $createdAt, $updatedAt),
                         'due_at' => null,
                         'priority' => 'normal',
-                        'allowed_actions' => $actionsEnabled ? ['approve', 'return'] : [],
+                        'allowed_actions' => $actionsEnabled ? ['approve'] /* ตีกลับต้องเลือกโครงการในระบบหลัก */ : [],
                         'revision' => $rev,
                         'updated_at' => $updatedAt,
                         'title' => $isPendingRecheck ? 'พิจารณาคำขอบรรจุแผนซ้ำ' : 'พิจารณาคำขออนุมัติบรรจุแผน',

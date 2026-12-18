@@ -338,6 +338,29 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 		font-weight: 400;
 		color: #334155;
 	}
+	.po-overview-scope #projectOverviewTable .pm-ov-view-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: .25rem;
+		margin-left: .35rem;
+		padding: .05rem .5rem;
+		border: 1px solid #c4b5fd;
+		border-radius: 999px;
+		background: #f5f3ff;
+		color: #6d28d9;
+		font-size: .72rem;
+		font-weight: 600;
+		white-space: nowrap;
+		text-decoration: none;
+		vertical-align: middle;
+	}
+	.po-overview-scope #projectOverviewTable .pm-ov-view-btn:hover {
+		background: #6d28d9;
+		color: #fff;
+	}
+	@media print {
+		.po-overview-scope #projectOverviewTable .pm-ov-view-btn { display: none !important; }
+	}
 	.po-overview-scope #projectOverviewTable .pm-project-head {
 		display: block;
 		margin-top: .12rem;
@@ -524,13 +547,40 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 
 	<?php function project()
 	{
-		global $db_Project, $db_person, $db_pbmBudget;
+		global $db_Project, $db_person, $db_pbmBudget, $db_KPI;
 
 		$page = $_GET['page'];
 		$op_from = $_GET['op'];
+		$pm_ov_can_view_detail = false;
+		if (defined('PLAN_ADMIN') && PLAN_ADMIN) {
+			$pm_ov_can_view_detail = true;
+		} elseif ($db_person instanceof mysqli && function_exists('pm_staff_can_view_all_projects_readonly')) {
+			$pm_ov_me = null;
+			$pm_ov_stmt = mysqli_prepare($db_person, "SELECT id, code, unit_code FROM staff WHERE code = ? AND email = ? LIMIT 1");
+			if ($pm_ov_stmt) {
+				$pm_ov_sc = (string)($_SESSION['code'] ?? '');
+				$pm_ov_se = (string)($_SESSION['r_email'] ?? '');
+				mysqli_stmt_bind_param($pm_ov_stmt, 'ss', $pm_ov_sc, $pm_ov_se);
+				mysqli_stmt_execute($pm_ov_stmt);
+				$pm_ov_res = mysqli_stmt_get_result($pm_ov_stmt);
+				$pm_ov_me = $pm_ov_res ? mysqli_fetch_assoc($pm_ov_res) : null;
+				mysqli_stmt_close($pm_ov_stmt);
+			}
+			if (is_array($pm_ov_me)) {
+				$pm_ov_can_view_detail = pm_staff_can_view_all_projects_readonly(
+					$db_Project,
+					(int)($pm_ov_me['id'] ?? 0),
+					(string)($pm_ov_me['code'] ?? ''),
+					(string)($pm_ov_me['unit_code'] ?? '')
+				);
+			}
+		}
 		$years_select = $_GET['years_select'] ?? '';
 		$unit_filter = isset($_GET['unit_filter']) ? trim((string)$_GET['unit_filter']) : '';
 		$q = isset($_GET['q']) ? trim((string)$_GET['q']) : '';
+		$status_filter = isset($_GET['status_filter']) ? trim((string)$_GET['status_filter']) : '';
+		$frame_filter = isset($_GET['frame_filter']) ? trim((string)$_GET['frame_filter']) : '';
+		$side_filter = isset($_GET['side_filter']) ? trim((string)$_GET['side_filter']) : '';
 		$project_group = isset($_GET['project_group']) ? trim((string)$_GET['project_group']) : 'draft';
 		if ($project_group !== 'draft' && $project_group !== 'plan') {
 			$project_group = 'draft';
@@ -626,7 +676,7 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 			}
 		}
 		$overview_rows = function_exists('getOverviewProjectList')
-			? getOverviewProjectList($db_Project, $years_select, $unit_filter, $q)
+			? getOverviewProjectList($db_Project, $years_select, $unit_filter, '')
 			: [];
 		$overview_rows_filtered = [];
 		if (!empty($overview_rows)) {
@@ -659,6 +709,98 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 			}
 		}
 
+		// สถานะ A/B ของแต่ละโครงการ (ใช้ทั้งป้ายสถานะและตัวกรอง)
+		$pm_ov_rr_rejected_ids = [];
+		$pm_ov_chg_pending_ids = [];
+		$pm_ov_chg_unapplied_ids = [];
+		$pm_ov_cancel_maps = ['pending' => [], 'cancelled' => []];
+		$__ovIds = [];
+		$__ovRrPending = [];
+		foreach ($overview_rows_filtered as $__ovPr) {
+			$__ovPid = (int)($__ovPr['id'] ?? 0);
+			if ($__ovPid <= 0) {
+				continue;
+			}
+			$__ovIds[] = $__ovPid;
+			$__ovSub = trim((string)($__ovPr['result_report_submitted_at'] ?? ''));
+			$__ovDone = trim((string)($__ovPr['result_report_completed_at'] ?? ''));
+			if ($__ovSub !== '' && $__ovDone === '') {
+				$__ovRrPending[] = $__ovPid;
+			}
+		}
+		if (function_exists('pm_load_pending_change_project_ids') && !empty($__ovIds)) {
+			$pm_ov_chg_pending_ids = pm_load_pending_change_project_ids($db_Project, $__ovIds);
+			$pm_ov_chg_unapplied_ids = function_exists('pm_load_unapplied_change_project_ids')
+				? pm_load_unapplied_change_project_ids($db_Project, $__ovIds)
+				: [];
+		}
+		if (function_exists('pm_load_cancel_status_maps') && !empty($__ovIds)) {
+			$pm_ov_cancel_maps = pm_load_cancel_status_maps($db_Project, $__ovIds);
+		}
+		if (!empty($__ovRrPending)) {
+			$__ovRrIn = implode(',', array_map('intval', array_unique($__ovRrPending)));
+			$qOvRrRej = @mysqli_query(
+				$db_Project,
+				"SELECT DISTINCT project_id FROM project_result_report_certifier_decision
+				 WHERE project_id IN (" . $__ovRrIn . ") AND decision='rejected'"
+			);
+			while ($qOvRrRej && ($__ovRrj = mysqli_fetch_assoc($qOvRrRej))) {
+				$__ovRid = (int)($__ovRrj['project_id'] ?? 0);
+				if ($__ovRid > 0) {
+					$pm_ov_rr_rejected_ids[$__ovRid] = true;
+				}
+			}
+		}
+		$pm_ov_ab_map = [];
+		foreach ($overview_rows_filtered as $row) {
+			$pid_ov = (int)($row['id'] ?? 0);
+			$pm_ov_ab_map[$pid_ov] = function_exists('pm_resolve_ab_status')
+				? pm_resolve_ab_status($row, [
+					'db' => $db_Project,
+					'user_fix_note' => trim((string)($row['user_fix_note'] ?? '')),
+					'operate_reply_note' => trim((string)($row['operate_submitter_reply_note'] ?? '')),
+					'report_submitted_at' => trim((string)($row['result_report_submitted_at'] ?? '')),
+					'report_completed_at' => trim((string)($row['result_report_completed_at'] ?? '')),
+					'report_plan_closed_at' => trim((string)($row['result_report_plan_closed_at'] ?? '')),
+					'report_rejected' => !empty($pm_ov_rr_rejected_ids[$pid_ov]),
+					'cancelled' => !empty($pm_ov_cancel_maps['cancelled'][$pid_ov]),
+					'cancel_pending' => !empty($pm_ov_cancel_maps['pending'][$pid_ov]),
+					'change_pending' => !empty($pm_ov_chg_pending_ids[$pid_ov]),
+					'change_wait_apply' => !empty($pm_ov_chg_unapplied_ids[$pid_ov]),
+				])
+				: [
+					'label' => '-',
+					'mod' => 'unknown',
+					'icon' => 'fa-minus-circle',
+				];
+		}
+		$pm_ov_status_options = function_exists('pm_ab_status_filter_options')
+			? pm_ab_status_filter_options(array_values($pm_ov_ab_map), $project_group, $status_filter)
+			: [];
+		if ($status_filter !== '' && !isset($pm_ov_status_options[$status_filter])) {
+			$status_filter = '';
+		}
+		if ($status_filter !== '') {
+			$overview_rows_filtered = array_values(array_filter($overview_rows_filtered, static function ($r) use ($pm_ov_ab_map, $status_filter) {
+				return (string)($pm_ov_ab_map[(int)($r['id'] ?? 0)]['mod'] ?? '') === $status_filter;
+			}));
+		}
+		$pm_ov_cons_opts = function_exists('pm_consistency_filter_options')
+			? pm_consistency_filter_options($db_KPI ?? null, $db_Project, (string)$years_select)
+			: ['frames' => [], 'sides' => [], 'aps' => []];
+		[$frame_filter, $side_filter] = function_exists('pm_consistency_filter_normalize')
+			? pm_consistency_filter_normalize($frame_filter, $side_filter, $pm_ov_cons_opts)
+			: ['', ''];
+		if (function_exists('pm_filter_projects_by_consistency')) {
+			$overview_rows_filtered = pm_filter_projects_by_consistency($db_Project, $overview_rows_filtered, $frame_filter, $side_filter);
+		}
+		$type_filter = isset($_GET['type_filter']) ? trim((string)$_GET['type_filter']) : '';
+		$pm_ov_type_options = pm_project_type_filter_options($db_Project, $type_filter);
+		if ($type_filter !== '' && !isset($pm_ov_type_options[$type_filter])) {
+			$type_filter = '';
+		}
+		$overview_rows_filtered = pm_filter_projects_by_type($db_Project, $overview_rows_filtered, $type_filter);
+
 		$head_name_cache_ov = [];
 		$getHeadNameOv = function ($pid) use ($db_Project, $db_person, &$head_name_cache_ov) {
 			$pid = (int)$pid;
@@ -685,14 +827,10 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 		};
 	?>
 		<div class="po-overview-scope">
-		<form id="poOverviewFilterForm" method="get" class="d-none" aria-hidden="true">
-			<input type="hidden" name="page" value="project_all">
-			<input type="hidden" name="project_group" value="<?= htmlspecialchars($project_group, ENT_QUOTES, 'UTF-8') ?>">
-		</form>
 
 		<div class="card acard pm-list-card mb-4 shadow-sm border-0">
-			<div class="card-header bgc-white border-b-1 brc-default-l2 py-3 po-overview-toolbar">
-				<div class="d-flex flex-column flex-xl-row align-items-stretch align-items-xl-center justify-content-between gap-3 w-100">
+			<div class="card-header bgc-white border-b-1 brc-default-l2 py-3 po-overview-toolbar flex-wrap">
+				<div class="d-flex flex-column flex-md-row align-items-stretch align-items-md-center justify-content-between gap-3 w-100" style="flex:0 0 100%;">
 					<h5 class="card-title text-primary-d2 mb-0 text-120">
 						<i class="fa fa-th-large mr-2"></i> โครงการทั้งหมด
 						<span class="text-secondary-d2 text-95 ml-1">ประจำปีงบประมาณ
@@ -703,35 +841,6 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 						<span class="badge badge-pill bgc-default-l3 text-dark-m1 text-90 font-normal ml-2 border brc-default-m2">ดูได้อย่างเดียว</span>
 					</h5>
 					<div class="d-flex align-items-center flex-wrap pm-manage-toolbar justify-content-xl-end">
-						<div class="po-unit-select-wrap">
-							<select class="form-control form-control-sm po-unit-select"
-								form="poOverviewFilterForm"
-								name="unit_filter"
-								onchange="document.getElementById('poOverviewFilterForm').submit();"
-								title="กรองหน่วยงาน">
-								<option value="">ทั้งหมด — หน่วยงาน</option>
-								<?php foreach ($unit_list as $u): ?>
-									<option value="<?= htmlspecialchars((string)($u['code'] ?? ''), ENT_QUOTES, 'UTF-8'); ?>"
-										<?= ($unit_filter !== '' && $unit_filter === (string)($u['code'] ?? '')) ? 'selected' : ''; ?>>
-										<?= htmlspecialchars((string)($u['name'] ?? ''), ENT_QUOTES, 'UTF-8'); ?>
-									</option>
-								<?php endforeach; ?>
-							</select>
-						</div>
-						<div class="pm-year-select-wrap">
-							<select class="form-control form-control-sm ace-select pm-year-select"
-								form="poOverviewFilterForm"
-								name="years_select"
-								onchange="document.getElementById('poOverviewFilterForm').submit();">
-								<?php foreach ($year_list as $year): ?>
-									<option value="<?= htmlspecialchars($year['budget_year_name']); ?>"
-										<?= ($years_select == $year['budget_year_name']) ? 'selected' : ''; ?>>
-										<?= htmlspecialchars($year['budget_year_name']); ?>
-									</option>
-								<?php endforeach; ?>
-							</select>
-						</div>
-						<input type="search" id="overviewListSearch" class="form-control form-control-sm" style="width:min(100%, 320px);" placeholder="ค้นหา: รหัส / ชื่อโครงการ / หน่วยงาน" autocomplete="off" value="<?= htmlspecialchars($q, ENT_QUOTES, 'UTF-8'); ?>">
 						<select id="overviewPerPage" class="form-control form-control-sm" style="width: 150px;" title="จำนวนรายการต่อหน้า">
 							<option value="20" selected>20 รายการ/หน้า</option>
 							<option value="all">แสดงทั้งหมด</option>
@@ -741,19 +850,57 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 						</button>
 					</div>
 				</div>
+				<?php
+					pm_render_project_filter_bar([
+						'on_change' => 'pmOverviewNavigate',
+						'year_list' => $year_list,
+						'years_select' => (string)$years_select,
+						'unit_list' => $unit_list,
+						'unit_filter' => (string)$unit_filter,
+						'status_options' => $pm_ov_status_options,
+						'status_filter' => (string)$status_filter,
+						'consistency' => $pm_ov_cons_opts,
+						'frame_filter' => (string)$frame_filter,
+						'side_filter' => (string)$side_filter,
+						'type_options' => $pm_ov_type_options,
+						'type_filter' => (string)$type_filter,
+						'search_id' => 'overviewListSearch',
+						'search_value' => (string)$q,
+					]);
+				?>
+				<script>
+				function pmOverviewNavigate(changed){
+					var val = function(id){ var el = document.getElementById(id); return el ? el.value : ''; };
+					var frame = val('pmFrameFilter'), side = val('pmSideFilter');
+					if (changed === 'frame' || changed === 'year') side = '';
+					if (changed === 'year') frame = '';
+					var u = '?page=project_all&years_select=' + encodeURIComponent(val('pmYearSelect'))
+						+ '&project_group=<?= htmlspecialchars($project_group, ENT_QUOTES, 'UTF-8') ?>';
+					var unit = val('pmUnitFilter'), st = val('pmStatusFilter'), type = val('pmTypeFilter');
+					var q = String(val('overviewListSearch') || '').trim();
+					if (unit) u += '&unit_filter=' + encodeURIComponent(unit);
+					if (type) u += '&type_filter=' + encodeURIComponent(type);
+					if (st) u += '&status_filter=' + encodeURIComponent(st);
+					if (frame) u += '&frame_filter=' + encodeURIComponent(frame);
+					if (side) u += '&side_filter=' + encodeURIComponent(side);
+					if (q) u += '&q=' + encodeURIComponent(q);
+					window.location = u;
+				}
+				</script>
 			</div>
 			<div class="card-body pt-3">
-				<div class="mb-3">
+				<div class="mb-3 pm-list-topbar">
 					<div class="pm-group-switch">
 						<a class="pm-group-btn <?= $project_group === 'draft' ? 'pm-active-draft' : 'pm-inactive' ?>"
-							href="?page=project_all&years_select=<?= htmlspecialchars($years_select, ENT_QUOTES, 'UTF-8') ?>&project_group=draft&unit_filter=<?= urlencode((string)$unit_filter) ?>&q=<?= urlencode((string)$q) ?>">
+							href="?page=project_all&years_select=<?= htmlspecialchars($years_select, ENT_QUOTES, 'UTF-8') ?>&project_group=draft&unit_filter=<?= urlencode((string)$unit_filter) ?>&q=<?= urlencode((string)$q) ?>&frame_filter=<?= urlencode((string)$frame_filter) ?>&side_filter=<?= urlencode((string)$side_filter) ?>&type_filter=<?= urlencode((string)$type_filter) ?>">
 							ร่างโครงการ
 						</a>
 						<a class="pm-group-btn <?= $project_group === 'plan' ? 'pm-active-plan' : 'pm-inactive' ?>"
-							href="?page=project_all&years_select=<?= htmlspecialchars($years_select, ENT_QUOTES, 'UTF-8') ?>&project_group=plan&unit_filter=<?= urlencode((string)$unit_filter) ?>&q=<?= urlencode((string)$q) ?>">
+							href="?page=project_all&years_select=<?= htmlspecialchars($years_select, ENT_QUOTES, 'UTF-8') ?>&project_group=plan&unit_filter=<?= urlencode((string)$unit_filter) ?>&q=<?= urlencode((string)$q) ?>&frame_filter=<?= urlencode((string)$frame_filter) ?>&side_filter=<?= urlencode((string)$side_filter) ?>&type_filter=<?= urlencode((string)$type_filter) ?>">
 							แผนงานประจำปี
 						</a>
 					</div>
+					<?php pm_render_project_summary_chips(true); ?>
 				</div>
 				<div class="table-responsive pm-table-wrap">
 					<table class="table table-bordered table-hover table-striped text-95 mb-0" id="projectOverviewTable">
@@ -788,47 +935,6 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 						<tbody>
 						<?php
 						if (!empty($overview_rows_filtered)) :
-							$pm_ov_rr_rejected_ids = [];
-							$pm_ov_chg_pending_ids = [];
-							$pm_ov_chg_unapplied_ids = [];
-							$pm_ov_cancel_maps = ['pending' => [], 'cancelled' => []];
-							$__ovIds = [];
-							$__ovRrPending = [];
-							foreach ($overview_rows_filtered as $__ovPr) {
-								$__ovPid = (int)($__ovPr['id'] ?? 0);
-								if ($__ovPid <= 0) {
-									continue;
-								}
-								$__ovIds[] = $__ovPid;
-								$__ovSub = trim((string)($__ovPr['result_report_submitted_at'] ?? ''));
-								$__ovDone = trim((string)($__ovPr['result_report_completed_at'] ?? ''));
-								if ($__ovSub !== '' && $__ovDone === '') {
-									$__ovRrPending[] = $__ovPid;
-								}
-							}
-							if (function_exists('pm_load_pending_change_project_ids') && !empty($__ovIds)) {
-								$pm_ov_chg_pending_ids = pm_load_pending_change_project_ids($db_Project, $__ovIds);
-								$pm_ov_chg_unapplied_ids = function_exists('pm_load_unapplied_change_project_ids')
-									? pm_load_unapplied_change_project_ids($db_Project, $__ovIds)
-									: [];
-							}
-							if (function_exists('pm_load_cancel_status_maps') && !empty($__ovIds)) {
-								$pm_ov_cancel_maps = pm_load_cancel_status_maps($db_Project, $__ovIds);
-							}
-							if (!empty($__ovRrPending)) {
-								$__ovRrIn = implode(',', array_map('intval', array_unique($__ovRrPending)));
-								$qOvRrRej = @mysqli_query(
-									$db_Project,
-									"SELECT DISTINCT project_id FROM project_result_report_certifier_decision
-									 WHERE project_id IN (" . $__ovRrIn . ") AND decision='rejected'"
-								);
-								while ($qOvRrRej && ($__ovRrj = mysqli_fetch_assoc($qOvRrRej))) {
-									$__ovRid = (int)($__ovRrj['project_id'] ?? 0);
-									if ($__ovRid > 0) {
-										$pm_ov_rr_rejected_ids[$__ovRid] = true;
-									}
-								}
-							}
 							foreach ($overview_rows_filtered as $i => $row) :
 								$pid_ov = (int)($row['id'] ?? 0);
 								$head_name = $getHeadNameOv($pid_ov);
@@ -858,25 +964,7 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 								$disb = (float)($row['disburse_total'] ?? 0);
 								$st = (string)($row['status_project'] ?? '0');
 								// ใช้ extra ชุดเดียวกับหน้ารายการโครงการของฉัน ให้ป้ายสถานะตรงกัน
-								$pm_ab_ov = function_exists('pm_resolve_ab_status')
-									? pm_resolve_ab_status($row, [
-										'db' => $db_Project,
-										'user_fix_note' => trim((string)($row['user_fix_note'] ?? '')),
-										'operate_reply_note' => trim((string)($row['operate_submitter_reply_note'] ?? '')),
-										'report_submitted_at' => trim((string)($row['result_report_submitted_at'] ?? '')),
-										'report_completed_at' => trim((string)($row['result_report_completed_at'] ?? '')),
-										'report_plan_closed_at' => trim((string)($row['result_report_plan_closed_at'] ?? '')),
-										'report_rejected' => !empty($pm_ov_rr_rejected_ids[$pid_ov]),
-										'cancelled' => !empty($pm_ov_cancel_maps['cancelled'][$pid_ov]),
-										'cancel_pending' => !empty($pm_ov_cancel_maps['pending'][$pid_ov]),
-										'change_pending' => !empty($pm_ov_chg_pending_ids[$pid_ov]),
-										'change_wait_apply' => !empty($pm_ov_chg_unapplied_ids[$pid_ov]),
-									])
-									: [
-										'label' => '-',
-										'mod' => 'unknown',
-										'icon' => 'fa-minus-circle',
-									];
+								$pm_ab_ov = $pm_ov_ab_map[$pid_ov] ?? ['label' => '-', 'mod' => 'unknown', 'icon' => 'fa-minus-circle'];
 								$status_txt = (string)($pm_ab_ov['label'] ?? '-');
 								$status_mod = (string)($pm_ab_ov['mod'] ?? 'unknown');
 								$status_icon = (string)($pm_ab_ov['icon'] ?? 'fa-minus-circle');
@@ -891,7 +979,8 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 								$search_text = strtolower(trim(
 									(string)($row['code_pre_project'] ?? '') . ' ' .
 									(string)($row['name_project'] ?? '') . ' ' .
-									(string)$unit_name
+									(string)$unit_name . ' ' .
+									(function_exists('pm_admin_tags_search_text') ? pm_admin_tags_search_text($row['admin_tags'] ?? '') : '')
 								));
 						?>
 							<tr data-overview-row="1"
@@ -907,7 +996,7 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 								<td class="text-center"><?= (int)($i + 1); ?></td>
 								<td class="text-nowrap"><?= htmlspecialchars((string)($row['code_pre_project'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></td>
 								<td>
-									<div class="pm-project-name"><?= htmlspecialchars((string)($row['name_project'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></div>
+									<div class="pm-project-name"><?= htmlspecialchars((string)($row['name_project'] ?? ''), ENT_QUOTES, 'UTF-8'); ?><?php if ($pm_ov_can_view_detail && $pid_ov > 0) : ?> <a class="pm-ov-view-btn" href="?page=project_manage&amp;op=add_project&amp;view=1&amp;project_id=<?= $pid_ov ?>&amp;years_select=<?= rawurlencode((string)($row['year_project'] ?? $years_select)) ?>&amp;back_to=<?= rawurlencode('?page=' . $page . '&years_select=' . $years_select) ?>" title="เปิดดูรายละเอียดโครงการ (อ่านอย่างเดียว)"><i class="fa fa-eye"></i> เปิดดู</a><?php endif; ?></div>
 									<small class="pm-project-head"><i class="fa fa-user-tie mr-1"></i><?= htmlspecialchars($head_name, ENT_QUOTES, 'UTF-8'); ?></small>
 								</td>
 								<td><?= htmlspecialchars($unit_name, ENT_QUOTES, 'UTF-8'); ?></td>
@@ -1033,6 +1122,7 @@ if ($op === 'save_data_consistency_kpi_project' && ($_SERVER['REQUEST_METHOD'] ?
 
 				var filtered = getFilteredRows();
 				var total = filtered.length;
+				if (window.pmUpdateSummaryChips) window.pmUpdateSummaryChips(filtered);
 				var perPage = getPerPage();
 				var totalPages = perPage === 0 ? 1 : Math.max(1, Math.ceil(total / perPage));
 				if (currentPage > totalPages) currentPage = totalPages;

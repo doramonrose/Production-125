@@ -3181,6 +3181,44 @@ if (!function_exists('pm_budget_other_action_type_label')) {
 	}
 }
 
+/**
+ * วันที่เริ่มนับรายการยืมเงิน/ขออนุมัติเดินทางว่าเป็นของโครงการ (Y-m-d) = วันที่ผู้อนุมัติดำเนินการคนสุดท้ายอนุมัติ
+ * ยังอนุมัติไม่ครบ → '9999-12-31' (ไม่แสดงเลย); โครงการเดิมที่ไม่มีลำดับอนุมัติดำเนินการ → null (ไม่กรอง)
+ */
+function pm_project_external_action_cutoff($db_Project, int $projectId): ?string
+{
+    if ($projectId <= 0 || !$db_Project) {
+        return null;
+    }
+    $q = @mysqli_query(
+        $db_Project,
+        "SELECT COUNT(*) AS n,
+                MAX(CASE WHEN decision='approved' THEN decided_at END) AS last_at
+         FROM project_operate_approver_decision
+         WHERE project_id='" . $projectId . "'"
+    );
+    $r = $q ? mysqli_fetch_assoc($q) : null;
+    if (!$r || (int)($r['n'] ?? 0) === 0) {
+        return null;
+    }
+    if (!function_exists('pm_is_operate_final_approved') || !pm_is_operate_final_approved($db_Project, $projectId)) {
+        return '9999-12-31';
+    }
+    $lastAt = trim((string)($r['last_at'] ?? ''));
+    return $lastAt !== '' ? substr($lastAt, 0, 10) : null;
+}
+
+function pm_filter_external_actions_for_project(array $rows, ?string $cutoff): array
+{
+    if ($cutoff === null) {
+        return $rows;
+    }
+    return array_values(array_filter($rows, static function ($row) use ($cutoff) {
+        $d = substr(trim((string)($row['request_date'] ?? '')), 0, 10);
+        return $d !== '' && $d >= $cutoff;
+    }));
+}
+
 // All loan integration is server-to-server HTTP; no loan database connection.
 function pm_project_loan_api($db_Project, int $projectId, string $actionType = 'loan'): array
 {
@@ -3244,10 +3282,11 @@ if (!function_exists('pm_render_budget_other_actions_table')) {
 	function pm_render_budget_other_actions_table($db_Project, $db_person, int $project_id, bool $allow_edit = true): void
 	{
 		$rows = pm_load_budget_other_actions($db_Project, $project_id);
+		$extCutoff = pm_project_external_action_cutoff($db_Project, $project_id);
 		$loanResult = pm_project_loan_api($db_Project, $project_id);
-		if (!empty($loanResult['ok'])) $rows = array_merge($rows, $loanResult['data'] ?? []);
+		if (!empty($loanResult['ok'])) $rows = array_merge($rows, pm_filter_external_actions_for_project($loanResult['data'] ?? [], $extCutoff));
         $travelResult = pm_project_loan_api($db_Project, $project_id, 'travel');
-        if (!empty($travelResult['ok'])) $rows = array_merge($rows, $travelResult['data'] ?? []);
+        if (!empty($travelResult['ok'])) $rows = array_merge($rows, pm_filter_external_actions_for_project($travelResult['data'] ?? [], $extCutoff));
         usort($rows, static function ($a, $b) { return strcmp((string)($b['request_date'] ?? ''), (string)($a['request_date'] ?? '')); });
 		$fmt = function ($v) {
 			$f = (float)$v;
@@ -3462,6 +3501,13 @@ $page = isset($_GET['page']) ? trim((string)$_GET['page']) : '';
 $op   = isset($_GET['op']) ? trim((string)$_GET['op']) : '';
 if ($op === '' && isset($_POST['op'])) {
 	$op = trim((string)$_POST['op']);
+}
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $op !== '') {
+	require_once __DIR__ . '/../fn/pm_notify.php';
+	pm_notify_bind_db($db_Project ?? null, $db_person ?? null);
+	if (pm_turn_watch_op_matches($op)) {
+		pm_turn_watch_schedule();
+	}
 }
 
 // ส่วนที่ 4 กิจกรรม/ขั้นตอนการดำเนินงาน (AJAX)
@@ -3685,7 +3731,7 @@ if ($op === 'render_activity_table') {
 	$canViewActivity = false;
 	try {
 		$canViewActivity = (defined('PLAN_ADMIN') && PLAN_ADMIN)
-			|| (function_exists('staffCanViewPreProjectManageDetail') && staffCanViewPreProjectManageDetail($db_Project, $project_id, $sid, $staff_code, $unit_code));
+			|| (function_exists('staffCanViewPreProjectManageDetail') && pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code));
 	} catch (Throwable $e) {
 		echo json_encode(['ok' => 0, 'msg' => 'โหลดไม่สำเร็จ: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
 		exit;
@@ -4356,7 +4402,7 @@ if ($op === 'get_budget_disburse_report_ajax') {
 			$unit_code = (string)($rw['unit_code'] ?? '');
 		}
 	}
-	if ($sid <= 0 || !staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
+	if ($sid <= 0 || (!staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code) && !pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code))) {
 		echo json_encode(['ok' => 0, 'msg' => 'ไม่มีสิทธิ์เข้าถึงข้อมูล'], JSON_UNESCAPED_UNICODE);
 		exit;
 	}
@@ -4968,7 +5014,7 @@ if ($op === 'get_budget_disburse_external_ajax') {
 		}
 	}
 	$canView = $sid > 0 && (
-		(function_exists('staffCanViewPreProjectManageDetail') && staffCanViewPreProjectManageDetail($db_Project, $project_id, $sid, $staff_code, $unit_code))
+		(function_exists('staffCanViewPreProjectManageDetail') && pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code))
 		|| (function_exists('staffCanFillKpiProjectResult') && staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code))
 		|| (defined('PLAN_ADMIN') && PLAN_ADMIN)
 	);
@@ -5360,7 +5406,7 @@ if ($op === 'get_project_evaluation_ajax') {
 			$unit_code = (string)($rw['unit_code'] ?? '');
 		}
 	}
-	if ($sid <= 0 || !staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
+	if ($sid <= 0 || (!staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code) && !pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code))) {
 		echo json_encode(['ok' => 0, 'msg' => 'ไม่มีสิทธิ์เข้าถึงข้อมูล'], JSON_UNESCAPED_UNICODE);
 		exit;
 	}
@@ -5485,7 +5531,7 @@ if ($op === 'get_project_report_submit_ajax') {
 			$unit_code = (string)($rw['unit_code'] ?? '');
 		}
 	}
-	if ($sid <= 0 || !staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
+	if ($sid <= 0 || (!staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code) && !pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code))) {
 		echo json_encode(['ok' => 0, 'msg' => 'ไม่มีสิทธิ์เข้าถึงข้อมูล'], JSON_UNESCAPED_UNICODE);
 		exit;
 	}
@@ -5671,7 +5717,7 @@ if ($op === 'render_budget_table') {
 	$canViewBudget = false;
 	try {
 		$canViewBudget = (defined('PLAN_ADMIN') && PLAN_ADMIN)
-			|| (function_exists('staffCanViewPreProjectManageDetail') && staffCanViewPreProjectManageDetail($db_Project, $project_id, $sid, $staff_code, $unit_code));
+			|| (function_exists('staffCanViewPreProjectManageDetail') && pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code));
 	} catch (Throwable $e) {
 		echo json_encode(['ok' => 0, 'msg' => 'โหลดไม่สำเร็จ: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
 		exit;
@@ -6121,9 +6167,25 @@ if ($op === 'save_data_kpi_project_ajax') {
 	$hasKpiNameCol  = isset($kpiCols['kpi_name']);
 	$hasKpiUnitCol  = isset($kpiCols['kpi_unit']);
 
+	if ($type !== 'insert') {
+		$qOwn = @mysqli_query($db_Project, "SELECT id FROM project_kpi WHERE id='" . (int)$project_kpi_id . "' AND code_pre_project='" . (int)$project_id . "' AND status<>'99' LIMIT 1");
+		if (!$qOwn || mysqli_num_rows($qOwn) === 0) {
+			echo json_encode(['ok' => 0, 'msg' => 'ไม่พบตัวชี้วัดนี้ในโครงการ'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+	}
+
 	if ($type === 'delete') {
 		if ($project_kpi_id <= 0) {
 			echo json_encode(['ok' => 0, 'msg' => 'ไม่พบรายการที่ต้องการลบ'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		if (function_exists('ensureKpiResultSchema')) {
+			ensureKpiResultSchema($db_Project);
+		}
+		$qHasRes = @mysqli_query($db_Project, "SELECT 1 FROM project_kpi_result WHERE project_kpi_id='" . (int)$project_kpi_id . "' AND status='1' LIMIT 1");
+		if ($qHasRes && mysqli_num_rows($qHasRes) > 0) {
+			echo json_encode(['ok' => 0, 'msg' => 'ตัวชี้วัดนี้มีการกรอกผลแล้ว กรุณาลบผลที่กรอกก่อนลบตัวชี้วัด'], JSON_UNESCAPED_UNICODE);
 			exit;
 		}
 		$pid = (int)$project_kpi_id;
@@ -6513,7 +6575,7 @@ if ($op === 'list_kpi_result_ajax') {
 			$unit_code = (string)($rw['unit_code'] ?? '');
 		}
 	}
-	if ($sid <= 0 || !staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
+	if ($sid <= 0 || (!staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code) && !pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code))) {
 		echo json_encode(['ok' => 0, 'msg' => 'ไม่มีสิทธิ์เข้าถึงข้อมูล'], JSON_UNESCAPED_UNICODE);
 		exit;
 	}
@@ -6770,7 +6832,7 @@ if ($op === 'get_activity_disbursement_ajax') {
 			$unit_code = (string)($rw['unit_code'] ?? '');
 		}
 	}
-	if ($sid <= 0 || !staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
+	if ($sid <= 0 || (!staffCanFillKpiProjectResult($db_Project, $project_id, $sid, $staff_code, $unit_code) && !pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code))) {
 		echo json_encode(['ok' => 0, 'msg' => 'ไม่มีสิทธิ์เข้าถึงข้อมูล'], JSON_UNESCAPED_UNICODE);
 		exit;
 	}
@@ -7208,7 +7270,7 @@ if ($op === 'render_kpi_goal_table') {
 			$unit_code = (string)($rw['unit_code'] ?? '');
 		}
 	}
-	if ($sid <= 0 || !function_exists('staffCanViewPreProjectManageDetail') || !staffCanViewPreProjectManageDetail($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
+	if ($sid <= 0 || !function_exists('staffCanViewPreProjectManageDetail') || !pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
 		echo json_encode(['ok' => 0, 'msg' => 'ไม่มีสิทธิ์เข้าถึงข้อมูล']);
 		exit;
 	}
@@ -7226,6 +7288,8 @@ if ($op === 'render_kpi_goal_table') {
 			&& pm_is_include_meeting_view_only((string)($rpKpi['status_project'] ?? ''), (string)($rpKpi['notify_result'] ?? ''));
 	}
 	$pm_show_kpi_result_btn = pm_project_allows_kpi_result_fill($db_Project, $project_id);
+	// B3 อนุมัติ/อยู่ระหว่างดำเนินการ: Plan Admin แก้ไข/ลบตัวชี้วัดได้คู่กับปุ่มกรอกผล
+	$pm_kpi_admin_edit = $pm_show_kpi_result_btn && pm_admin_can_edit_activity_budget($db_Project, (int)$project_id);
 	$kpi_results_map = $pm_show_kpi_result_btn
 		? pm_load_project_kpi_results_map($db_Project, $project_id)
 		: [];
@@ -7319,9 +7383,10 @@ if ($op === 'render_kpi_goal_table') {
 												$kpi_results_map,
 												'fill'
 											); ?>
-										<?php elseif (empty($pm_kpi_hide_edit)): ?>
+										<?php endif; ?>
+										<?php if ((!$pm_show_kpi_result_btn && empty($pm_kpi_hide_edit)) || !empty($pm_kpi_admin_edit)): ?>
 											<button type="button"
-												class="btn btn-link p-0 btn-kpi-goal-edit pm-inline-act pm-inline-act-edit"
+												class="btn btn-link p-0 btn-kpi-goal-edit pm-inline-act pm-inline-act-edit<?= !empty($pm_kpi_admin_edit) ? ' pm-kpi-admin-act' : '' ?>"
 												title="แก้ไข"
 												data-kpi-goal-action="edit"
 												data-kpi-goal-row="<?= $payloadJson ?>"
@@ -7330,7 +7395,7 @@ if ($op === 'render_kpi_goal_table') {
 												<i class="fa fa-pen"></i>
 											</button>
 											<button type="button"
-												class="btn btn-link p-0 btn-kpi-goal-delete pm-inline-act pm-inline-act-del"
+												class="btn btn-link p-0 btn-kpi-goal-delete pm-inline-act pm-inline-act-del<?= !empty($pm_kpi_admin_edit) ? ' pm-kpi-admin-act' : '' ?>"
 												title="ลบ"
 												data-kpi-goal-action="delete"
 												data-kpi-goal-id="<?= (int)($pk['id'] ?? 0) ?>">
@@ -9870,20 +9935,7 @@ if ($op === 'notify_plan_result_ajax') {
 		if (function_exists('pm_exit_if_project_plan_closed')) {
 			pm_exit_if_project_plan_closed($db_Project, $project_id);
 		}
-		if ($notify_result !== 'rejected' && $budget_code === '') {
-			echo json_encode(['ok' => 0, 'msg' => 'กรุณาเลือกแหล่งงบประมาณ'], JSON_UNESCAPED_UNICODE);
-			exit;
-		}
-		if ($notify_result === 'rejected') {
-			$budget_code = '';
-			$budget_other = '';
-			$approved_budget = 0.0;
-			$show_on_leave_system = 0;
-		}
-		if ($approved_budget < 0) {
-			echo json_encode(['ok' => 0, 'msg' => 'จำนวนเงินอนุมัติต้องไม่ติดลบ'], JSON_UNESCAPED_UNICODE);
-			exit;
-		}
+		// แหล่งงบ / วงเงิน / แสดงบนระบบลาราชการ กรอกที่ส่วนที่ 8 เท่านั้น — แจ้งผลไม่ทับค่าเดิม
 		if (in_array($notify_result, ['included_edit', 'rejected'], true) && $notify_note === '') {
 			echo json_encode(['ok' => 0, 'msg' => ($notify_result === 'rejected' ? 'กรุณาระบุเหตุผลที่ไม่ผ่านการพิจารณา' : 'กรุณาระบุรายละเอียดที่ให้แก้ไข')], JSON_UNESCAPED_UNICODE);
 			exit;
@@ -9941,17 +9993,6 @@ if ($op === 'notify_plan_result_ajax') {
 			}
 		}
 		$sets = [];
-		if ($notify_result !== 'rejected') {
-			if (isset($preCols['code_budget'])) {
-				$sets[] = "code_budget = '$escBudgetCode'";
-			}
-			if (isset($preCols['budget_other'])) {
-				$sets[] = "budget_other = " . ($budget_code === '99' ? ("'" . $escBudgetOther . "'") : "IFNULL(budget_other,'')");
-			}
-			if (isset($preCols['notify_approved_budget'])) {
-				$sets[] = "notify_approved_budget = '" . number_format($approved_budget, 2, '.', '') . "'";
-			}
-		}
 		if (isset($preCols['notify_result'])) {
 			$sets[] = "notify_result = '$escResult'";
 		}
@@ -9960,9 +10001,6 @@ if ($op === 'notify_plan_result_ajax') {
 		}
 		if (isset($preCols['notify_result_at'])) {
 			$sets[] = "notify_result_at = NOW()";
-		}
-		if (isset($preCols['show_on_leave_system'])) {
-			$sets[] = "show_on_leave_system = '" . (int)$show_on_leave_system . "'";
 		}
 		$sets[] = "status_project = '$newStatus'";
 		$sets[] = "dates = NOW()";
@@ -9974,54 +10012,6 @@ if ($op === 'notify_plan_result_ajax') {
 		if (!$ok) {
 			echo json_encode(['ok' => 0, 'msg' => (mysqli_error($db_Project) ?: 'บันทึกแจ้งผลไม่สำเร็จ')], JSON_UNESCAPED_UNICODE);
 			exit;
-		}
-		// ให้แหล่งงบอยู่ใน project_budget ด้วย — pre_project ไม่มีคอลัมน์ code_budget ใน schema จริง
-		if ($notify_result !== 'rejected' && $budget_code !== '') {
-			$sidPb = 0;
-			$sess_email_pb = $_SESSION['r_email'] ?? '';
-			$sess_code_pb = $_SESSION['code'] ?? '';
-			if ($sess_email_pb !== '' && $sess_code_pb !== '' && isset($db_person) && $db_person instanceof mysqli) {
-				$stPbSid = mysqli_prepare($db_person, 'SELECT id FROM staff WHERE email = ? AND code = ? LIMIT 1');
-				if ($stPbSid) {
-					mysqli_stmt_bind_param($stPbSid, 'ss', $sess_email_pb, $sess_code_pb);
-					mysqli_stmt_execute($stPbSid);
-					$rsPbSid = mysqli_stmt_get_result($stPbSid);
-					$rwPbSid = $rsPbSid ? mysqli_fetch_assoc($rsPbSid) : null;
-					$sidPb = (int)($rwPbSid['id'] ?? 0);
-				}
-			}
-			if ($sidPb <= 0 && !empty($staff_id)) {
-				$sidPb = (int)$staff_id;
-			}
-			if (function_exists('pm_ensure_project_budget_amount_column')) {
-				pm_ensure_project_budget_amount_column($db_Project);
-			}
-			@mysqli_query(
-				$db_Project,
-				"UPDATE project_budget SET status='99', dates=NOW()
-				 WHERE project_id='" . (int)$project_id . "' AND status!='99'"
-			);
-			$boSave = ($budget_code === '99') ? $budget_other : '';
-			$stbPb = @mysqli_prepare(
-				$db_Project,
-				"INSERT INTO project_budget (project_id, code_budget, budget_other, budget_amount, status, dates, staff_insert)
-				 VALUES (?, ?, ?, ?, '1', NOW(), ?)"
-			);
-			if ($stbPb) {
-				mysqli_stmt_bind_param($stbPb, 'issdi', $project_id, $budget_code, $boSave, $approved_budget, $sidPb);
-				if (!mysqli_stmt_execute($stbPb)) {
-					// fallback ไม่มี budget_amount
-					$stbPb2 = @mysqli_prepare(
-						$db_Project,
-						"INSERT INTO project_budget (project_id, code_budget, budget_other, status, dates, staff_insert)
-						 VALUES (?, ?, ?, '1', NOW(), ?)"
-					);
-					if ($stbPb2) {
-						mysqli_stmt_bind_param($stbPb2, 'issi', $project_id, $budget_code, $boSave, $sidPb);
-						mysqli_stmt_execute($stbPb2);
-					}
-				}
-			}
 		}
 		// log: เก็บประวัติการแจ้งผล/ตีกลับจากหน่วยแผน
 		@mysqli_query($db_Project, "CREATE TABLE IF NOT EXISTS project_plan_review_log (
@@ -10059,7 +10049,7 @@ if ($op === 'notify_plan_result_ajax') {
 	}
 }
 
-// หน่วยแผนกำหนด/แก้ไขแหล่งงบ (ยื่นระหว่างปี + flow พิจารณาแผนปกติหลังนำเข้าที่ประชุม/แจ้งผล)
+// หน่วยแผนกำหนด/แก้ไขแหล่งงบที่ส่วนที่ 8 ได้ตั้งแต่สถานะร่าง
 if ($op === 'plan_admin_set_budget_source_ajax') {
 	header('Content-Type: application/json; charset=utf-8');
 	try {
@@ -10076,8 +10066,9 @@ if ($op === 'plan_admin_set_budget_source_ajax') {
 		$budget_other = trim((string)($_POST['budget_other'] ?? ''));
 		$show_on_leave_system = (isset($_POST['show_on_leave_system']) && (string)$_POST['show_on_leave_system'] === '1') ? 1 : 0;
 		$has_show_on_leave_post = array_key_exists('show_on_leave_system', $_POST);
-		if ($project_id <= 0 || $budget_code === '') {
-			echo json_encode(['ok' => 0, 'msg' => 'กรุณาเลือกแหล่งงบประมาณ'], JSON_UNESCAPED_UNICODE);
+		$leave_only = isset($_POST['leave_only']) && (string)$_POST['leave_only'] === '1';
+		if ($project_id <= 0 || (!$leave_only && $budget_code === '')) {
+			echo json_encode(['ok' => 0, 'msg' => $leave_only ? 'ไม่พบโครงการ' : 'กรุณาเลือกแหล่งงบประมาณ'], JSON_UNESCAPED_UNICODE);
 			exit;
 		}
 		if (function_exists('pm_exit_if_project_plan_closed')) {
@@ -10110,14 +10101,30 @@ if ($op === 'plan_admin_set_budget_source_ajax') {
 			exit;
 		}
 		$stNow = (string)($row['status_project'] ?? '');
-		// 1 = อนุมัติ/ระหว่างปี, 4 = นำเข้าที่ประชุมหรือแจ้งผลบรรจุแผนแล้ว, 8 = ให้แก้ไข
-		if (!in_array($stNow, ['1', '4', '8'], true)) {
+		// กรอกแหล่งงบได้ตั้งแต่ร่าง (0) จนถึงขั้นตอนถัดไป ยกเว้นไม่ผ่านการพิจารณา
+		if ($stNow === '9') {
 			echo json_encode(['ok' => 0, 'msg' => 'สถานะโครงการนี้ไม่อนุญาตให้แก้ไขแหล่งงบ'], JSON_UNESCAPED_UNICODE);
 			exit;
 		}
 		$nrNow = trim((string)($row['notify_result'] ?? ''));
 		if ($nrNow !== '' && preg_match('/ไม่ผ่าน/u', $nrNow)) {
 			echo json_encode(['ok' => 0, 'msg' => 'โครงการที่ไม่ผ่านการพิจารณา แก้ไขแหล่งงบไม่ได้'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		if ($leave_only) {
+			$okLeave = @mysqli_query(
+				$db_Project,
+				"UPDATE pre_project SET show_on_leave_system='" . (int)$show_on_leave_system . "', dates=NOW()
+				 WHERE id='" . (int)$project_id . "' LIMIT 1"
+			);
+			if (!$okLeave) {
+				echo json_encode(['ok' => 0, 'msg' => (mysqli_error($db_Project) ?: 'บันทึกการแสดงบนระบบลาราชการไม่สำเร็จ')], JSON_UNESCAPED_UNICODE);
+				exit;
+			}
+			echo json_encode([
+				'ok' => 1,
+				'show_on_leave_system' => (int)$show_on_leave_system,
+			], JSON_UNESCAPED_UNICODE);
 			exit;
 		}
 		$sourcesJsonRaw = trim((string)($_POST['sources_json'] ?? ''));
@@ -10199,6 +10206,12 @@ if ($op === 'plan_admin_set_budget_source_ajax') {
 			$caps = function_exists('pm_project_budget_amount_caps')
 				? pm_project_budget_amount_caps($db_Project, (int)$project_id)
 				: ['approved' => null, 'expense' => 0.0];
+			// ส่วนที่ 8 เป็นที่กรอกวงเงินแหล่งงบ — ไม่ล็อกด้วยยอดที่เคยแจ้งผล
+			// และถ้ายังไม่มีรายละเอียดค่าใช้จ่าย ให้บันทึกแหล่งงบได้ตั้งแต่ร่าง
+			$caps['approved'] = null;
+			if ((float)($caps['expense'] ?? 0) <= 0.0001) {
+				$caps['expense'] = $sumAmount;
+			}
 			$sumErr = function_exists('pm_budget_source_sum_error')
 				? pm_budget_source_sum_error($sumAmount, $caps)
 				: '';
@@ -10232,6 +10245,9 @@ if ($op === 'plan_admin_set_budget_source_ajax') {
 			}
 			if ($has_show_on_leave_post && isset($preCols['show_on_leave_system'])) {
 				$preSets[] = "show_on_leave_system='" . (int)$show_on_leave_system . "'";
+			}
+			if (isset($preCols['notify_approved_budget'])) {
+				$preSets[] = "notify_approved_budget='" . number_format($sumAmount, 2, '.', '') . "'";
 			}
 			if ($preSets) {
 				$preSets[] = 'dates=NOW()';
@@ -10487,13 +10503,6 @@ if (!function_exists('pm_render_plan_budget_source_editor')) {
 				</div>
 				<div id="pmPaBudgetChosen" class="mt-2"></div>
 				<div id="pmPaBudgetCapNote" class="small text-muted mt-1"></div>
-				<label class="pm-pa-leave-check mb-0 mt-2">
-					<input type="checkbox" id="pmPaShowLeave" value="1"<?= !empty($showOnLeave) ? ' checked' : '' ?>>
-					<span>
-						<span class="pm-pa-leave-check-text">แสดงรายการที่ระบบลาราชการ</span>
-						<span class="pm-pa-leave-check-hint">ติ๊กเพื่อให้โครงการนี้ไปแสดงต่อในระบบลาราชการ</span>
-					</span>
-				</label>
 				<div class="mt-2">
 					<button type="button" class="btn btn-sm btn-success font-weight-bold" id="btnPmPaBudgetSave">บันทึกแหล่งงบประมาณ</button>
 					<button type="button" class="btn btn-sm btn-outline-secondary" id="btnPmPaBudgetCancel">ยกเลิก</button>
@@ -10527,7 +10536,16 @@ if (!function_exists('pm_render_plan_budget_source_editor')) {
 			var projectYear = <?= json_encode($projectYear, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
 			var savedShowLeave = <?= !empty($showOnLeave) ? 'true' : 'false' ?>;
 			var savedSources = <?= json_encode((function_exists('pm_project_budget_source_rows') ? pm_project_budget_source_rows($db_Project ?? null, (int)$projectId) : []), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
-			var budgetCaps = <?= json_encode((function_exists('pm_project_budget_amount_caps') ? pm_project_budget_amount_caps($db_Project ?? null, (int)$projectId) : ['approved' => null, 'expense' => 0]), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+			var budgetCaps = <?= json_encode((function () use ($db_Project, $projectId) {
+				$caps = function_exists('pm_project_budget_amount_caps')
+					? pm_project_budget_amount_caps($db_Project ?? null, (int)$projectId)
+					: ['approved' => null, 'expense' => 0];
+				if (!is_array($caps)) {
+					$caps = ['approved' => null, 'expense' => 0];
+				}
+				$caps['approved'] = null;
+				return $caps;
+			})(), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
 			var opts = <?= $optsJson ?>;
 			if (!Array.isArray(opts)) opts = [];
 			function yearKey(y){
@@ -10621,10 +10639,10 @@ if (!function_exists('pm_render_plan_budget_source_editor')) {
 				});
 				var sum = chosenSum();
 				var note = 'รวม ' + money(sum) + ' บาท';
-				if (budgetCaps && budgetCaps.approved !== null && budgetCaps.approved !== undefined && budgetCaps.approved !== '') {
-					note += ' · ห้ามเกินงบที่อนุมัติ ' + money(budgetCaps.approved) + ' บาท';
+				var expenseCap = budgetCaps ? parseFloat(budgetCaps.expense) : 0;
+				if (isFinite(expenseCap) && expenseCap > 0) {
+					note += ' · ห้ามเกินยอดรายละเอียดค่าใช้จ่าย ' + money(expenseCap) + ' บาท';
 				}
-				note += ' · ห้ามเกินยอดรายละเอียดค่าใช้จ่าย ' + money(budgetCaps && budgetCaps.expense) + ' บาท';
 				$('#pmPaBudgetCapNote').text(note);
 			}
 			function seedChosen(){
@@ -10644,10 +10662,45 @@ if (!function_exists('pm_render_plan_budget_source_editor')) {
 			}
 			$(document).on('click', '#btnPmPaBudgetEdit', function(){
 				$('#pmPaBudgetEditBox').removeClass('d-none');
-				$('#pmPaShowLeave').prop('checked', !!savedShowLeave);
 				fillYears();
 				fillSelect();
 				seedChosen();
+			});
+			$(document).on('change', '#pmPaShowLeave', function(){
+				var showLeave = $(this).is(':checked') ? 1 : 0;
+				var $cb = $(this).prop('disabled', true);
+				$('#pmPaLeaveSaveState').text('กำลังบันทึก...');
+				$.ajax({
+					url: '?page=project_manage',
+					type: 'POST',
+					dataType: 'text',
+					data: {
+						op: 'plan_admin_set_budget_source_ajax',
+						project_id: projectId,
+						leave_only: 1,
+						show_on_leave_system: showLeave
+					}
+				}).done(function(raw){
+					var res = null;
+					try { res = JSON.parse(String(raw || '')); } catch (e) { res = null; }
+					if (res && Number(res.ok) === 1) {
+						savedShowLeave = showLeave === 1;
+						$('#pmPaLeaveSaveState').text('บันทึกแล้ว');
+						return;
+					}
+					$cb.prop('checked', !showLeave);
+					$('#pmPaLeaveSaveState').text('');
+					var msg = (res && res.msg) ? res.msg : 'บันทึกไม่สำเร็จ';
+					if (typeof Swal !== 'undefined') Swal.fire({icon:'error', title: msg});
+					else alert(msg);
+				}).fail(function(){
+					$cb.prop('checked', !showLeave);
+					$('#pmPaLeaveSaveState').text('');
+					if (typeof Swal !== 'undefined') Swal.fire({icon:'error', title:'บันทึกไม่สำเร็จ'});
+					else alert('บันทึกไม่สำเร็จ');
+				}).always(function(){
+					$cb.prop('disabled', false);
+				});
 			});
 			$(document).on('click', '#btnPmPaBudgetAdd', function(){
 				var code = String($('#pmPaBudgetCode').val() || '').trim();
@@ -10829,6 +10882,403 @@ if ($op === 'plan_admin_edit_include_cert_row_ajax') {
 		echo json_encode(['ok' => 1, 'msg' => 'บันทึกการแก้ไขผู้ตรวจสอบแล้ว'], JSON_UNESCAPED_UNICODE);
 		exit;
 	} catch (Throwable $e) {
+		echo json_encode(['ok' => 0, 'msg' => 'เกิดข้อผิดพลาด: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
+		exit;
+	}
+}
+
+// Plan Admin: แก้ชื่อ / ลบ / สลับลำดับผู้ตรวจสอบที่ยังไม่บันทึกผล (ขอบรรจุแผน + ขอดำเนินโครงการ)
+if ($op === 'plan_admin_cert_chain_ajax') {
+	header('Content-Type: application/json; charset=utf-8');
+	try {
+		while (ob_get_level()) {
+			@ob_end_clean();
+		}
+		@ob_start();
+		@ob_clean();
+		if (!(defined('PLAN_ADMIN') && PLAN_ADMIN)) {
+			echo json_encode(['ok' => 0, 'msg' => 'ไม่มีสิทธิ์ใช้งานเมนูนี้'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		$chain = trim((string)($_POST['chain'] ?? ''));
+		$action = trim((string)($_POST['action'] ?? ''));
+		$sortOrder = isset($_POST['sort_order']) ? (int)$_POST['sort_order'] : 0;
+		$newStaffId = isset($_POST['staff_id']) ? (int)$_POST['staff_id'] : 0;
+		$newPosition = trim((string)($_POST['position'] ?? ''));
+		if (!in_array($chain, ['include', 'operate'], true) || !in_array($action, ['edit', 'delete', 'move_up', 'move_down'], true) || $sortOrder <= 0) {
+			echo json_encode(['ok' => 0, 'msg' => 'ข้อมูลไม่ถูกต้อง'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		if ($action === 'edit' && ($newStaffId <= 0 || $newPosition === '')) {
+			echo json_encode(['ok' => 0, 'msg' => 'กรุณากรอกผู้ตรวจสอบและตำแหน่งให้ครบ'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		$sess_email = $_SESSION['r_email'] ?? '';
+		$sess_code = $_SESSION['code'] ?? '';
+		$sid = 0;
+		if ($sess_email !== '' && $sess_code !== '' && isset($db_person) && $db_person instanceof mysqli) {
+			$stSid = mysqli_prepare($db_person, 'SELECT id FROM staff WHERE email = ? AND code = ? LIMIT 1');
+			if ($stSid) {
+				mysqli_stmt_bind_param($stSid, 'ss', $sess_email, $sess_code);
+				mysqli_stmt_execute($stSid);
+				$rsSid = mysqli_stmt_get_result($stSid);
+				$rwSid = $rsSid ? mysqli_fetch_assoc($rsSid) : null;
+				$sid = (int)($rwSid['id'] ?? 0);
+			}
+		}
+		$isLocked = static function (string $decision): bool {
+			return trim($decision) !== '';
+		};
+		$applyChainAction = static function (array $rows, string $action, int $sortOrder, int $newStaffId, string $newPosition) use ($isLocked): array {
+			usort($rows, static function ($a, $b) {
+				return ((int)($a['sort_order'] ?? 0)) <=> ((int)($b['sort_order'] ?? 0));
+			});
+			$idx = -1;
+			foreach ($rows as $i => $row) {
+				if ((int)($row['sort_order'] ?? 0) === $sortOrder) {
+					$idx = $i;
+					break;
+				}
+			}
+			if ($idx < 0) {
+				return ['ok' => 0, 'msg' => 'ไม่พบลำดับที่ระบุ'];
+			}
+			if ($isLocked((string)($rows[$idx]['decision'] ?? ''))) {
+				return ['ok' => 0, 'msg' => 'ลำดับนี้บันทึกผลแล้ว แก้ไข ลบ หรือเรียงใหม่ไม่ได้'];
+			}
+			if ($action === 'edit') {
+				foreach ($rows as $i => $row) {
+					if ($i !== $idx && (int)($row['staff_id'] ?? 0) === $newStaffId) {
+						return ['ok' => 0, 'msg' => 'ผู้ตรวจสอบคนนี้อยู่ในลำดับอื่นแล้ว'];
+					}
+				}
+				$rows[$idx]['staff_id'] = $newStaffId;
+				$rows[$idx]['position'] = $newPosition;
+				return ['ok' => 1, 'rows' => array_values($rows), 'msg' => 'บันทึกการแก้ไขผู้ตรวจสอบแล้ว'];
+			}
+			if ($action === 'move_up' || $action === 'move_down') {
+				$other = $idx + ($action === 'move_up' ? -1 : 1);
+				if (!isset($rows[$other])) {
+					return ['ok' => 0, 'msg' => $action === 'move_up' ? 'อยู่ลำดับแรกแล้ว' : 'อยู่ลำดับสุดท้ายแล้ว'];
+				}
+				if ($isLocked((string)($rows[$other]['decision'] ?? ''))) {
+					return ['ok' => 0, 'msg' => 'สลับกับลำดับที่บันทึกผลแล้วไม่ได้'];
+				}
+				$staffA = (int)$rows[$idx]['staff_id'];
+				$posA = (string)$rows[$idx]['position'];
+				$rows[$idx]['staff_id'] = (int)$rows[$other]['staff_id'];
+				$rows[$idx]['position'] = (string)$rows[$other]['position'];
+				$rows[$other]['staff_id'] = $staffA;
+				$rows[$other]['position'] = $posA;
+				return ['ok' => 1, 'rows' => array_values($rows), 'msg' => 'เรียงลำดับผู้ตรวจสอบแล้ว'];
+			}
+			if (count($rows) <= 1) {
+				return ['ok' => 0, 'msg' => 'ต้องมีผู้ตรวจสอบอย่างน้อย 1 คน'];
+			}
+			for ($j = $idx + 1, $n = count($rows); $j < $n; $j++) {
+				if ($isLocked((string)($rows[$j]['decision'] ?? ''))) {
+					return ['ok' => 0, 'msg' => 'มีลำดับที่บันทึกผลแล้วอยู่ถัดไป จึงลบลำดับนี้ไม่ได้'];
+				}
+			}
+			$removedSort = (int)$rows[$idx]['sort_order'];
+			array_splice($rows, $idx, 1);
+			foreach ($rows as &$row) {
+				if ((int)$row['sort_order'] > $removedSort) {
+					$row['sort_order'] = (int)$row['sort_order'] - 1;
+				}
+			}
+			unset($row);
+			return ['ok' => 1, 'rows' => array_values($rows), 'deleted_sort' => $removedSort, 'msg' => 'ลบผู้ตรวจสอบออกจากลำดับแล้ว'];
+		};
+
+		if ($chain === 'include') {
+			$requestId = isset($_POST['request_id']) ? (int)$_POST['request_id'] : 0;
+			if ($requestId <= 0) {
+				echo json_encode(['ok' => 0, 'msg' => 'ไม่พบคำขอบรรจุแผน'], JSON_UNESCAPED_UNICODE);
+				exit;
+			}
+			if (function_exists('ensureIncludeRequestTables')) {
+				ensureIncludeRequestTables($db_Project);
+			}
+			$rows = [];
+			$qC = @mysqli_query(
+				$db_Project,
+				"SELECT id, sort_order, staff_id, position_title
+				 FROM project_include_request_certifier
+				 WHERE request_id='" . (int)$requestId . "'
+				 ORDER BY sort_order ASC"
+			);
+			while ($qC && ($cr = mysqli_fetch_assoc($qC))) {
+				$so = (int)($cr['sort_order'] ?? 0);
+				if ($so <= 0) {
+					continue;
+				}
+				$rows[] = [
+					'id' => (int)($cr['id'] ?? 0),
+					'sort_order' => $so,
+					'staff_id' => (int)($cr['staff_id'] ?? 0),
+					'position' => trim((string)($cr['position_title'] ?? '')),
+					'decision' => '',
+				];
+			}
+			if (!$rows) {
+				echo json_encode(['ok' => 0, 'msg' => 'ไม่พบลำดับผู้ตรวจสอบของคำขอนี้'], JSON_UNESCAPED_UNICODE);
+				exit;
+			}
+			$qD = @mysqli_query(
+				$db_Project,
+				"SELECT sort_order, decision FROM project_include_request_certifier_decision
+				 WHERE request_id='" . (int)$requestId . "'"
+			);
+			$decBySort = [];
+			while ($qD && ($dr = mysqli_fetch_assoc($qD))) {
+				$decBySort[(int)($dr['sort_order'] ?? 0)] = trim((string)($dr['decision'] ?? ''));
+			}
+			foreach ($rows as &$row) {
+				$row['decision'] = (string)($decBySort[(int)$row['sort_order']] ?? '');
+			}
+			unset($row);
+			$applied = $applyChainAction($rows, $action, $sortOrder, $newStaffId, $newPosition);
+			if (empty($applied['ok'])) {
+				echo json_encode(['ok' => 0, 'msg' => (string)($applied['msg'] ?? 'บันทึกไม่สำเร็จ')], JSON_UNESCAPED_UNICODE);
+				exit;
+			}
+			$newRows = $applied['rows'];
+			@mysqli_begin_transaction($db_Project);
+			if ($action === 'delete') {
+				$deletedSort = (int)($applied['deleted_sort'] ?? $sortOrder);
+				@mysqli_query(
+					$db_Project,
+					"DELETE FROM project_include_request_certifier_decision
+					 WHERE request_id='" . (int)$requestId . "'
+					   AND sort_order >= '" . $deletedSort . "'
+					   AND (decision IS NULL OR TRIM(decision)='')"
+				);
+				@mysqli_query(
+					$db_Project,
+					"UPDATE project_include_request_action_log
+					 SET sort_order='0'
+					 WHERE request_id='" . (int)$requestId . "' AND sort_order='" . $deletedSort . "'"
+				);
+				@mysqli_query(
+					$db_Project,
+					"UPDATE project_include_request_action_log
+					 SET sort_order = sort_order - 1
+					 WHERE request_id='" . (int)$requestId . "' AND sort_order > '" . $deletedSort . "'"
+				);
+			}
+			@mysqli_query(
+				$db_Project,
+				"UPDATE project_include_request_certifier
+				 SET sort_order = sort_order + 100
+				 WHERE request_id='" . (int)$requestId . "'"
+			);
+			$keepIds = [];
+			foreach ($newRows as $row) {
+				$rid = (int)($row['id'] ?? 0);
+				if ($rid <= 0) {
+					continue;
+				}
+				$keepIds[] = $rid;
+				$posEsc = mysqli_real_escape_string($db_Project, (string)$row['position']);
+				$okRow = @mysqli_query(
+					$db_Project,
+					"UPDATE project_include_request_certifier
+					 SET sort_order='" . (int)$row['sort_order'] . "',
+					     staff_id='" . (int)$row['staff_id'] . "',
+					     position_title='" . $posEsc . "'
+					 WHERE id='" . $rid . "' AND request_id='" . (int)$requestId . "'
+					 LIMIT 1"
+				);
+				if (!$okRow) {
+					@mysqli_rollback($db_Project);
+					echo json_encode(['ok' => 0, 'msg' => (mysqli_error($db_Project) ?: 'บันทึกลำดับไม่สำเร็จ')], JSON_UNESCAPED_UNICODE);
+					exit;
+				}
+				if ($action !== 'delete') {
+					@mysqli_query(
+						$db_Project,
+						"UPDATE project_include_request_certifier_decision
+						 SET staff_id='" . (int)$row['staff_id'] . "'
+						 WHERE request_id='" . (int)$requestId . "'
+						   AND sort_order='" . (int)$row['sort_order'] . "'
+						   AND (decision IS NULL OR TRIM(decision)='')"
+					);
+				}
+			}
+			if ($keepIds) {
+				@mysqli_query(
+					$db_Project,
+					"DELETE FROM project_include_request_certifier
+					 WHERE request_id='" . (int)$requestId . "'
+					   AND id NOT IN (" . implode(',', array_map('intval', $keepIds)) . ")"
+				);
+			}
+			$jsonRows = [];
+			foreach ($newRows as $row) {
+				$jsonRows[] = [
+					'staff_id' => (int)$row['staff_id'],
+					'position' => (string)$row['position'],
+					'sort_order' => (int)$row['sort_order'],
+				];
+			}
+			$jsonEsc = mysqli_real_escape_string($db_Project, json_encode($jsonRows, JSON_UNESCAPED_UNICODE));
+			$qCol = @mysqli_query($db_Project, "SHOW COLUMNS FROM pre_project LIKE 'include_certifiers_json'");
+			if ($qCol && mysqli_num_rows($qCol) > 0) {
+				@mysqli_query(
+					$db_Project,
+					"UPDATE pre_project p
+					 INNER JOIN project_include_request_item i ON i.project_id = p.id
+					 SET p.include_certifiers_json='" . $jsonEsc . "', p.dates=NOW()
+					 WHERE i.request_id='" . (int)$requestId . "'"
+				);
+			}
+			$metaEsc = mysqli_real_escape_string($db_Project, json_encode([
+				'action' => $action,
+				'sort_order' => $sortOrder,
+				'staff_id' => $newStaffId,
+				'position' => $newPosition,
+			], JSON_UNESCAPED_UNICODE));
+			@mysqli_query(
+				$db_Project,
+				"INSERT INTO project_include_request_action_log (request_id, action_type, actor_staff_id, note, meta_json, created_at)
+				 VALUES ('" . (int)$requestId . "', 'plan_admin_cert_chain', '" . (int)$sid . "', NULL, '" . $metaEsc . "', NOW())"
+			);
+			@mysqli_commit($db_Project);
+			echo json_encode(['ok' => 1, 'msg' => (string)$applied['msg']], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+
+		$projectId = isset($_POST['project_id']) ? (int)$_POST['project_id'] : 0;
+		if ($projectId <= 0) {
+			echo json_encode(['ok' => 0, 'msg' => 'ไม่พบโครงการ'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		$qP = @mysqli_query(
+			$db_Project,
+			"SELECT id, operate_certifiers_json FROM pre_project WHERE id='" . (int)$projectId . "' AND status='1' LIMIT 1"
+		);
+		$proj = $qP ? mysqli_fetch_assoc($qP) : null;
+		if (!$proj) {
+			echo json_encode(['ok' => 0, 'msg' => 'ไม่พบโครงการ'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		$raw = trim((string)($proj['operate_certifiers_json'] ?? ''));
+		$arr = $raw !== '' ? json_decode($raw, true) : [];
+		if (!is_array($arr) || !$arr) {
+			echo json_encode(['ok' => 0, 'msg' => 'ไม่พบลำดับผู้ตรวจสอบของโครงการนี้'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		$rows = [];
+		$seq = 0;
+		foreach ($arr as $item) {
+			if (!is_array($item)) {
+				continue;
+			}
+			$seq++;
+			$so = (int)($item['sort_order'] ?? 0);
+			if ($so <= 0) {
+				$so = $seq;
+			}
+			$staffId = (int)($item['staff_id'] ?? 0);
+			if ($staffId <= 0) {
+				continue;
+			}
+			$rows[] = [
+				'sort_order' => $so,
+				'staff_id' => $staffId,
+				'position' => trim((string)($item['position'] ?? $item['position_title'] ?? '')),
+				'decision' => '',
+			];
+		}
+		if (!$rows) {
+			echo json_encode(['ok' => 0, 'msg' => 'ไม่พบลำดับผู้ตรวจสอบของโครงการนี้'], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		$qD = @mysqli_query(
+			$db_Project,
+			"SELECT sort_order, decision FROM project_operate_certifier_decision WHERE project_id='" . (int)$projectId . "'"
+		);
+		$decBySort = [];
+		while ($qD && ($dr = mysqli_fetch_assoc($qD))) {
+			$decBySort[(int)($dr['sort_order'] ?? 0)] = trim((string)($dr['decision'] ?? ''));
+		}
+		foreach ($rows as &$row) {
+			$row['decision'] = (string)($decBySort[(int)$row['sort_order']] ?? '');
+		}
+		unset($row);
+		$applied = $applyChainAction($rows, $action, $sortOrder, $newStaffId, $newPosition);
+		if (empty($applied['ok'])) {
+			echo json_encode(['ok' => 0, 'msg' => (string)($applied['msg'] ?? 'บันทึกไม่สำเร็จ')], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		$newRows = $applied['rows'];
+		$jsonRows = [];
+		foreach ($newRows as $row) {
+			$jsonRows[] = [
+				'staff_id' => (int)$row['staff_id'],
+				'position' => (string)$row['position'],
+				'position_title' => (string)$row['position'],
+				'sort_order' => (int)$row['sort_order'],
+			];
+		}
+		$jsonEsc = mysqli_real_escape_string($db_Project, json_encode($jsonRows, JSON_UNESCAPED_UNICODE));
+		@mysqli_begin_transaction($db_Project);
+		$okUp = @mysqli_query(
+			$db_Project,
+			"UPDATE pre_project SET operate_certifiers_json='" . $jsonEsc . "', dates=NOW()
+			 WHERE id='" . (int)$projectId . "' AND status='1' LIMIT 1"
+		);
+		if (!$okUp) {
+			@mysqli_rollback($db_Project);
+			echo json_encode(['ok' => 0, 'msg' => (mysqli_error($db_Project) ?: 'บันทึกลำดับไม่สำเร็จ')], JSON_UNESCAPED_UNICODE);
+			exit;
+		}
+		if ($action === 'delete') {
+			$deletedSort = (int)($applied['deleted_sort'] ?? $sortOrder);
+			@mysqli_query(
+				$db_Project,
+				"DELETE FROM project_operate_certifier_decision
+				 WHERE project_id='" . (int)$projectId . "'
+				   AND sort_order >= '" . $deletedSort . "'
+				   AND (decision IS NULL OR TRIM(decision)='')"
+			);
+			@mysqli_query(
+				$db_Project,
+				"UPDATE project_operate_action_log
+				 SET sort_order='0'
+				 WHERE project_id='" . (int)$projectId . "' AND sort_order='" . $deletedSort . "'"
+			);
+			@mysqli_query(
+				$db_Project,
+				"UPDATE project_operate_action_log
+				 SET sort_order = sort_order - 1
+				 WHERE project_id='" . (int)$projectId . "' AND sort_order > '" . $deletedSort . "'"
+			);
+		} else {
+			foreach ($newRows as $row) {
+				@mysqli_query(
+					$db_Project,
+					"UPDATE project_operate_certifier_decision
+					 SET staff_id='" . (int)$row['staff_id'] . "'
+					 WHERE project_id='" . (int)$projectId . "'
+					   AND sort_order='" . (int)$row['sort_order'] . "'
+					   AND (decision IS NULL OR TRIM(decision)='')"
+				);
+			}
+		}
+		@mysqli_query(
+			$db_Project,
+			"INSERT INTO project_operate_action_log (project_id, action_type, actor_staff_id, sort_order, note, created_at)
+			 VALUES ('" . (int)$projectId . "', 'plan_admin_cert_chain', '" . (int)$sid . "', '" . (int)$sortOrder . "', NULL, NOW())"
+		);
+		@mysqli_commit($db_Project);
+		echo json_encode(['ok' => 1, 'msg' => (string)$applied['msg']], JSON_UNESCAPED_UNICODE);
+		exit;
+	} catch (Throwable $e) {
+		if (isset($db_Project) && $db_Project instanceof mysqli) {
+			@mysqli_rollback($db_Project);
+		}
 		echo json_encode(['ok' => 0, 'msg' => 'เกิดข้อผิดพลาด: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
 		exit;
 	}
@@ -12225,7 +12675,7 @@ if ($op === 'render_project_file_list') {
 			$unit_code = (string)($rw['unit_code'] ?? '');
 		}
 	}
-	if ($sid <= 0 || !function_exists('staffCanViewPreProjectManageDetail') || !staffCanViewPreProjectManageDetail($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
+	if ($sid <= 0 || !function_exists('staffCanViewPreProjectManageDetail') || !pm_staff_can_read_project($db_Project, $project_id, $sid, $staff_code, $unit_code)) {
 		echo json_encode(['ok' => 0, 'msg' => 'ไม่มีสิทธิ์เข้าถึงข้อมูล'], JSON_UNESCAPED_UNICODE);
 		exit;
 	}
@@ -12655,17 +13105,33 @@ if ($op === 'add_project') {
 	$ref_display = $ref_placeholder;
 
 	$edit_project_id = isset($_GET['project_id']) ? (int)$_GET['project_id'] : 0;
-	$pm_scroll_target = isset($_GET['pm_scroll']) ? trim((string)$_GET['pm_scroll']) : '';
-	$pm_back_to = trim((string)($_GET['back_to'] ?? ''));
-	if ($pm_back_to === '') {
-		$pm_back_to = trim((string)($_GET['backto'] ?? ''));
-		if ($pm_back_to !== '' && strpos($pm_back_to, '?') !== 0) {
-			$pm_back_to = '?' . ltrim($pm_back_to, '?');
+	// โหมดเปิดดูอย่างเดียว: จากปุ่ม "เปิดดู" (view=1) หรือผู้ที่ดูได้เพราะเป็นผู้บริหาร/admin เท่านั้น
+	$pm_view_only = false;
+	if ($edit_project_id > 0) {
+		$pm_view_only = (string)($_GET['view'] ?? '') === '1';
+		if (!$pm_view_only
+			&& function_exists('pm_staff_can_view_all_projects_readonly')
+			&& !staffCanViewPreProjectManageDetail($db_Project, $edit_project_id, (int)$staff_id, (string)$staff_code, (string)$code_unit)
+			&& pm_staff_can_view_all_projects_readonly($db_Project, (int)$staff_id, (string)$staff_code, (string)$code_unit)) {
+			$pm_view_only = true;
 		}
 	}
-	$pm_from_approve_inbox = ($pm_back_to !== '' && strpos(urldecode($pm_back_to), 'project_approve') !== false);
+	$pm_scroll_target = isset($_GET['pm_scroll']) ? trim((string)$_GET['pm_scroll']) : '';
+	$pm_back_raw = trim((string)($_GET['back_to'] ?? ''));
+	if ($pm_back_raw === '') {
+		$pm_back_raw = trim((string)($_GET['backto'] ?? ''));
+	}
+	$pm_back_raw = str_replace(["\r", "\n"], '', $pm_back_raw);
+	$pm_back_to = '';
+	if (preg_match('/^(\?page=[A-Za-z0-9_]+(?:&[A-Za-z0-9_\-]+=[^&\/?#]*)*)/', $pm_back_raw, $pmBackMatch)) {
+		$pm_back_to = (string)$pmBackMatch[1];
+	}
+	if ($pm_back_to !== '' && preg_match('/(?:^|[?&])op=add_project(?:&|$)/', $pm_back_to)) {
+		$pm_back_to = '';
+	}
+	$pm_from_approve_inbox = ($pm_back_to !== '' && strpos($pm_back_to, 'project_approve') !== false);
 	$pm_back_url = '?page=project_manage&years_select=' . rawurlencode((string)$years_select);
-	if ($pm_back_to !== '' && strpos($pm_back_to, '?page=') === 0 && strpos($pm_back_to, "\n") === false && strpos($pm_back_to, "\r") === false) {
+	if ($pm_back_to !== '') {
 		$pm_back_url = $pm_back_to;
 	}
 	$saved_pre = null;
@@ -14882,7 +15348,8 @@ if ($op === 'add_project') {
         .pm-wizard.pm-admin-activity-budget-edit #activity-table-wrap [data-action="edit-activity"],
         .pm-wizard.pm-admin-activity-budget-edit #budget-table-wrap [data-action="budget-item-edit"],
         .pm-wizard.pm-admin-activity-budget-edit #budget-table-wrap [data-action="budget-items"],
-        .pm-wizard.pm-admin-activity-budget-edit #budget-table-wrap [data-action="budget-plan"]{
+        .pm-wizard.pm-admin-activity-budget-edit #budget-table-wrap [data-action="budget-plan"],
+        .pm-wizard.pm-admin-activity-budget-edit .pm-kpi-name-actions .pm-kpi-admin-act[data-kpi-goal-action]{
             display: inline-flex !important;
             pointer-events: auto !important;
             opacity: 1 !important;
@@ -15618,6 +16085,24 @@ if ($op === 'add_project') {
 			position: relative;
 			z-index: 50;
 			pointer-events: auto !important;
+			display: flex;
+			flex-wrap: wrap;
+			justify-content: flex-end;
+			gap: .28rem;
+			max-width: 12.5rem;
+		}
+		.pm-chain-mini{
+			border-radius: .4rem;
+			font-weight: 800;
+			font-size: .72rem;
+			line-height: 1;
+			padding: .22rem .42rem;
+			min-width: 1.7rem;
+		}
+		.pm-chain-mini.pm-chain-move{
+			width: 1.7rem;
+			padding-left: 0;
+			padding-right: 0;
 		}
 		.pm-review-actions .pm-inc-edit-cert-row{
 			pointer-events: auto !important;
@@ -16009,7 +16494,7 @@ if ($op === 'add_project') {
 	<script src="https://cdnjs.cloudflare.com/ajax/libs/bootstrap-datepicker/1.9.0/locales/bootstrap-datepicker.th.min.js"></script>
 	<script src="https://cdn.jsdelivr.net/npm/summernote@0.8.20/dist/summernote-lite.min.js"></script>
 	<?php
-		$pm_is_plan_admin = (defined('PLAN_ADMIN') && PLAN_ADMIN);
+		$pm_is_plan_admin = (defined('PLAN_ADMIN') && PLAN_ADMIN) && empty($pm_view_only);
 		$pm_change_history = [];
 		$pm_chg_memos = [];
 		$pm_approve_memo_ready = false;
@@ -16143,6 +16628,19 @@ if ($op === 'add_project') {
 			$pm_lock_project_name = false;
 			$pm_hide_structure_edit_btns = false;
 		}
+		if (!empty($pm_view_only)) {
+			$pm_unit_admin_edit_waiting = false;
+			$pm_is_annual_plan_partial = false;
+			$pm_is_operate_returned_partial = false;
+			$pm_is_hard_lock = true;
+			$pm_lock_project_name = true;
+			$pm_hide_structure_edit_btns = true;
+			$pm_is_result_report_frozen = true;
+			$pm_can_fill_project_results = false;
+			$pm_can_edit_project_results = false;
+			$pm_result_report_resubmit = false;
+			$pm_from_approve_inbox = true;
+		}
 		// ตัดแถบขั้นตอนด้านบนออกแล้ว ใช้เครื่องหมาย * + ข้อความเตือนในแต่ละส่วนแทน
 		$pm_hide_add_stepper = true;
 		$pm_show_section_required_hints = ($edit_project_id <= 0)
@@ -16151,7 +16649,56 @@ if ($op === 'add_project') {
     <?php $pm_admin_edit_activity_budget = !empty($pm_is_plan_admin)
         && empty($pm_include_meeting_lock) && empty($pm_plan_fix_resubmit_lock) && empty($pm_operate_reply_sent_lock)
         && $edit_project_id > 0 && pm_admin_can_edit_activity_budget($db_Project, (int)$edit_project_id); ?>
-	<div class="pm-wizard<?= !empty($pm_admin_edit_activity_budget) ? ' pm-admin-activity-budget-edit' : '' ?> <?= $pm_is_hard_lock ? 'pm-submitted-lock' : '' ?><?= !empty($pm_is_annual_plan_partial) ? ' pm-annual-plan-partial-lock' : '' ?><?= !empty($pm_lock_project_name) ? ' pm-project-name-lock' : '' ?><?= !empty($pm_is_result_report_frozen) ? ' pm-result-report-lock' : '' ?><?= !empty($pm_hide_structure_edit_btns) ? ' pm-operate-approved-lock' : '' ?><?= !empty($pm_hide_add_stepper) ? ' pm-hide-add-stepper' : '' ?>">
+	<div class="pm-wizard<?= !empty($pm_admin_edit_activity_budget) ? ' pm-admin-activity-budget-edit' : '' ?> <?= $pm_is_hard_lock ? 'pm-submitted-lock' : '' ?><?= !empty($pm_is_annual_plan_partial) ? ' pm-annual-plan-partial-lock' : '' ?><?= !empty($pm_lock_project_name) ? ' pm-project-name-lock' : '' ?><?= !empty($pm_is_result_report_frozen) ? ' pm-result-report-lock' : '' ?><?= !empty($pm_hide_structure_edit_btns) ? ' pm-operate-approved-lock' : '' ?><?= !empty($pm_hide_add_stepper) ? ' pm-hide-add-stepper' : '' ?><?= !empty($pm_view_only) ? ' pm-view-only' : '' ?>">
+	<?php if (!empty($pm_view_only)): ?>
+	<style>
+		.pm-wizard.pm-view-only button:not(#btnPrintProject):not([data-dismiss]):not(.close):not(.pm-view-keep),
+		.pm-wizard.pm-view-only a.btn:not(#pmProjectBackBtn):not(.pm-view-keep),
+		.pm-wizard.pm-view-only input[type="file"],
+		.pm-wizard.pm-view-only .note-toolbar,
+		.pm-wizard.pm-view-only .text-danger:empty,
+		.pm-wizard.pm-view-only #name_project_req,
+		.pm-wizard.pm-view-only #year_project_req {
+			display: none !important;
+		}
+		.pm-wizard.pm-view-only .form-control,
+		.pm-wizard.pm-view-only select,
+		.pm-wizard.pm-view-only .note-editable {
+			pointer-events: none !important;
+		}
+		.pm-view-only-banner {
+			display: flex;
+			align-items: center;
+			gap: .5rem;
+			margin-bottom: .75rem;
+			padding: .55rem .9rem;
+			border: 1px solid #c4b5fd;
+			border-radius: .75rem;
+			background: #f5f3ff;
+			color: #5b21b6;
+			font-size: .85rem;
+		}
+	</style>
+	<script>
+		window.PM_VIEW_ONLY = true;
+		document.addEventListener('submit', function (e) {
+			if (e.target && e.target.closest && e.target.closest('.pm-wizard.pm-view-only')) {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+			}
+		}, true);
+		document.addEventListener('DOMContentLoaded', function () {
+			var lock = function () {
+				document.querySelectorAll('.pm-wizard.pm-view-only [contenteditable="true"]').forEach(function (el) {
+					el.setAttribute('contenteditable', 'false');
+				});
+			};
+			lock();
+			setTimeout(lock, 800);
+		});
+	</script>
+	<div class="pm-view-only-banner"><i class="fa fa-eye"></i> โหมดเปิดดูรายละเอียดโครงการ (อ่านอย่างเดียว ไม่สามารถแก้ไขได้)</div>
+	<?php endif ?>
 	<form method="POST" action="?page=project_manage&op=save_project" enctype="multipart/form-data" id="form-add-project">
 		<input type="hidden" name="op_from" value="add_project">
 		<input type="hidden" name="years_select" value="<?= htmlspecialchars($years_select, ENT_QUOTES, 'UTF-8') ?>">
@@ -16283,6 +16830,11 @@ if ($op === 'add_project') {
 					&& !empty($is_unit_admin)
 					&& !$pm_is_plan_admin
 					&& ($pm_status_now_h === '3');
+				if (!empty($pm_view_only)) {
+					$pm_can_submit_h = false;
+					$pm_can_recall_submit_h = false;
+					$pm_can_recall_include_h = false;
+				}
 				$pm_show_change_cancel_btns = ($edit_project_id > 0) && !empty($pm_early_operate_chain_all_done) && empty($pm_is_cancelled) && empty($pm_is_plan_closed_h);
 				if (!empty($pm_from_approve_inbox)) {
 					$pm_show_change_cancel_btns = false;
@@ -16399,9 +16951,46 @@ if ($op === 'add_project') {
 			?>
 	<div class="pm-project-toolbar">
 		<div class="pm-project-toolbar-left">
-			<a href="<?= htmlspecialchars($pm_back_url, ENT_QUOTES, 'UTF-8') ?>" class="btn btn-outline-secondary btn-sm pm-project-back-btn">
+			<a href="<?= htmlspecialchars($pm_back_url, ENT_QUOTES, 'UTF-8') ?>" class="btn btn-outline-secondary btn-sm pm-project-back-btn" id="pmProjectBackBtn" data-project-id="<?= (int)$edit_project_id ?>">
 				<i class="fa fa-arrow-left mr-1"></i> กลับ
 			</a>
+			<script>
+			(function(){
+				var btn = document.getElementById('pmProjectBackBtn');
+				if (!btn) return;
+				var pid = String(btn.getAttribute('data-project-id') || '0');
+				var key = 'pmProjectBackOrigin:' + pid;
+				function appUrl(raw){
+					try { return new URL(raw, location.href); } catch (e) { return null; }
+				}
+				function sameApp(raw){
+					var u = appUrl(raw);
+					return !!(u && u.origin === location.origin && /\/project\//.test(u.pathname));
+				}
+				function isThisProject(raw){
+					var u = appUrl(raw);
+					if (!u) return false;
+					return u.searchParams.get('page') === 'project_manage'
+						&& String(u.searchParams.get('op') || '') === 'add_project'
+						&& String(u.searchParams.get('project_id') || '0') === pid;
+				}
+				var ref = document.referrer || '';
+				if (sameApp(ref) && !isThisProject(ref)) {
+					try { sessionStorage.setItem(key, ref); } catch (e) {}
+				}
+				btn.addEventListener('click', function(e){
+					var dest = '';
+					try { dest = sessionStorage.getItem(key) || ''; } catch (err) {}
+					if ((!dest || !sameApp(dest) || isThisProject(dest)) && sameApp(ref) && !isThisProject(ref)) {
+						dest = ref;
+					}
+					if (dest && sameApp(dest) && !isThisProject(dest)) {
+						e.preventDefault();
+						location.href = dest;
+					}
+				});
+			})();
+			</script>
 			<div class="pm-header-doc-actions">
 				<button type="button" class="btn btn-sm pm-btn-print" id="btnPrintProject" data-project-id="<?= (int)$edit_project_id ?>">
 					<i class="fa fa-print mr-1"></i> พิมพ์โครงการ
@@ -16575,6 +17164,10 @@ if ($op === 'add_project') {
 							(($pm_status_now_h === '4') && ($pm_notify_result_h === 'บรรจุแผน'))
 							|| (!empty($pm_is_midyear) && $edit_project_id > 0 && in_array($pm_status_now_h, ['0', '8'], true))
 						);
+					if (!empty($pm_view_only)) {
+						$pm_show_request_operate_btn = false;
+						$pm_show_finish_report_btn = false;
+					}
 					$pm_operate_btn_midyear_wait = !empty($pm_is_midyear)
 						&& $edit_project_id > 0
 						&& in_array($pm_status_now_h, ['0', '8'], true)
@@ -18628,9 +19221,10 @@ if ($op === 'add_project') {
 																	$kpi_results_map,
 																	'fill'
 																); ?>
-															<?php elseif (empty($pm_hide_structure_edit_btns)): ?>
+															<?php endif; ?>
+															<?php if ((!$pm_show_kpi_result_btn && empty($pm_hide_structure_edit_btns)) || ($pm_show_kpi_result_btn && !empty($pm_admin_edit_activity_budget))): ?>
 																<button type="button"
-																	class="btn btn-link p-0 btn-kpi-goal-edit pm-inline-act pm-inline-act-edit"
+																	class="btn btn-link p-0 btn-kpi-goal-edit pm-inline-act pm-inline-act-edit<?= ($pm_show_kpi_result_btn && !empty($pm_admin_edit_activity_budget)) ? ' pm-kpi-admin-act' : '' ?>"
 																	title="แก้ไข"
 																	data-kpi-goal-action="edit"
 																	data-kpi-goal-row="<?= $payloadJson ?>"
@@ -18639,7 +19233,7 @@ if ($op === 'add_project') {
 																	<i class="fa fa-pen"></i>
 																</button>
 																<button type="button"
-																	class="btn btn-link p-0 btn-kpi-goal-delete pm-inline-act pm-inline-act-del"
+																	class="btn btn-link p-0 btn-kpi-goal-delete pm-inline-act pm-inline-act-del<?= ($pm_show_kpi_result_btn && !empty($pm_admin_edit_activity_budget)) ? ' pm-kpi-admin-act' : '' ?>"
 																	title="ลบ"
 																	data-kpi-goal-action="delete"
 																	data-kpi-goal-id="<?= (int)($pk['id'] ?? 0) ?>">
@@ -20141,10 +20735,10 @@ if ($op === 'add_project') {
 					} elseif ($pm_plan_budget_code !== '') {
 						$pm_pa_memo_budget_src = $pm_plan_budget_code;
 					}
-					// Admin แก้แหล่งงบได้ทั้งยื่นระหว่างปี และ flow พิจารณาแผนปกติ (สถานะ 4 = นำเข้าที่ประชุม/บรรจุแผนแล้ว)
+					// Admin กรอกแหล่งงบที่ส่วนที่ 8 ได้ตั้งแต่ร่าง ยกเว้นโครงการที่ไม่ผ่านการพิจารณา
 					$pm_plan_can_edit_budget_src = (defined('PLAN_ADMIN') && PLAN_ADMIN)
 						&& $edit_project_id > 0
-						&& in_array((string)($saved_pre['status_project'] ?? ''), ['1', '4', '8'], true)
+						&& (string)($saved_pre['status_project'] ?? '') !== '9'
 						&& !($pm_notify_result_txt !== '' && preg_match('/ไม่ผ่าน/u', $pm_notify_result_txt));
 					$pm_plan_budget_opts = [];
 					if ($pm_plan_can_edit_budget_src && function_exists('pm_plan_budget_source_choices')) {
@@ -20171,6 +20765,75 @@ if ($op === 'add_project') {
 						}
 						$pm_plan_budget_opts[] = ['id' => '99', 'code' => '99', 'name' => 'อื่น ๆ (ระบุเอง)', 'year' => ''];
 					}
+					$pm_s8_amount = 0.0;
+					$pm_s8_rows = ($edit_project_id > 0 && function_exists('pm_project_budget_source_rows'))
+						? pm_project_budget_source_rows($db_Project, (int)$edit_project_id)
+						: [];
+					if (is_array($pm_s8_rows)) {
+						foreach ($pm_s8_rows as $__s8) {
+							if (!is_array($__s8) || !isset($__s8['amount']) || $__s8['amount'] === '' || $__s8['amount'] === null) {
+								continue;
+							}
+							$pm_s8_amount += (float)$__s8['amount'];
+						}
+					}
+					if ($pm_s8_amount <= 0) {
+						$pm_s8_amount = (float)$pm_notify_budget_amt;
+					}
+					$pm_s8_src = trim((string)($pm_pa_memo_budget_src ?? ''));
+					if ($pm_s8_src === '' || $pm_s8_src === '-') {
+						$pm_s8_src = trim((string)($pm_notify_budget_src ?? ''));
+					}
+					$pm_s8_amt_txt = $pm_s8_amount > 0
+						? ((function_exists('pm_fmt_budget_source_money') ? pm_fmt_budget_source_money($pm_s8_amount) : number_format($pm_s8_amount, 2)) . ' บาท')
+						: '-';
+					?>
+				<div class="mb-4 pm-block" id="pm-section-8">
+					<div class="pm-section2-banner"><i class="fa fa-coins"></i> ส่วนที่ 8 แหล่งงบประมาณ</div>
+					<?php if ($edit_project_id <= 0): ?>
+						<p class="text-muted mb-0 mt-2"><small>กรุณาบันทึกโครงการก่อน เพื่อระบุแหล่งงบประมาณ</small></p>
+					<?php else: ?>
+						<div class="pm-notify-result-grid mt-2">
+							<div class="k">แหล่งงบ :</div>
+							<div class="v" style="white-space:pre-line;line-height:1.45;"><?= ($pm_s8_src !== '' && $pm_s8_src !== '-')
+								? (function_exists('pm_budget_source_label_html') ? pm_budget_source_label_html($pm_s8_src) : nl2br(htmlspecialchars($pm_s8_src, ENT_QUOTES, 'UTF-8'), false))
+								: '<span class="text-muted">ยังไม่ได้ระบุ</span>' ?></div>
+							<div class="k">วงเงิน :</div>
+							<div class="v"><?= htmlspecialchars($pm_s8_amt_txt, ENT_QUOTES, 'UTF-8') ?></div>
+							<div class="k">ระบบลาราชการ :</div>
+							<div class="v">
+								<?php if (!empty($pm_plan_can_edit_budget_src)): ?>
+									<label class="pm-pa-leave-check mb-0">
+										<input type="checkbox" id="pmPaShowLeave" value="1"<?= !empty($pm_show_on_leave_system) ? ' checked' : '' ?>>
+										<span>
+											<span class="pm-pa-leave-check-text">แสดงรายการที่ระบบลาราชการ</span>
+											<span class="pm-pa-leave-check-hint">ติ๊กเพื่อให้โครงการนี้ไปแสดงต่อในระบบลาราชการ <span id="pmPaLeaveSaveState"></span></span>
+										</span>
+									</label>
+								<?php elseif (!empty($pm_show_on_leave_system)): ?>
+									<span class="pm-notify-result-badge ok"><i class="fa fa-check-square"></i> แสดงรายการที่ระบบลาราชการ</span>
+								<?php else: ?>
+									<span class="text-muted">ไม่แสดง</span>
+								<?php endif; ?>
+							</div>
+						</div>
+						<?php if (!empty($pm_plan_can_edit_budget_src) && function_exists('pm_render_plan_budget_source_editor')): ?>
+							<?php
+								$pm_plan_budget_editor_rendered = true;
+								pm_render_plan_budget_source_editor(
+									(int)$edit_project_id,
+									(string)($pm_plan_budget_code ?? ''),
+									(string)($pm_plan_budget_other ?? ''),
+									is_array($pm_plan_budget_opts ?? null) ? $pm_plan_budget_opts : [],
+									(string)($years_select ?? ''),
+									!empty($pm_show_on_leave_system),
+									false
+								);
+							?>
+						<?php endif; ?>
+					<?php endif; ?>
+				</div>
+					<?php
 					if (
 						(defined('PLAN_ADMIN') && PLAN_ADMIN)
 						&& $edit_project_id > 0
@@ -20534,7 +21197,7 @@ if ($op === 'add_project') {
 					<?php if (!empty($pm_include_seq_rows)): ?>
 						<div class="pm-review-timeline mt-2">
 							<div class="pm-review-timeline-title">ลำดับการตรวจสอบ</div>
-							<?php foreach ($pm_include_seq_rows as $__sr): ?>
+							<?php foreach ($pm_include_seq_rows as $__idx => $__sr): ?>
 								<?php
 									$__st = (string)($__sr['status'] ?? 'pending');
 									$__badge = $__st === 'approved' ? 'ok' : ($__st === 'rejected' ? 'no' : 'warn');
@@ -20542,6 +21205,16 @@ if ($op === 'add_project') {
 									$__label = $__st === 'approved' ? 'ผ่านแล้ว' : ($__st === 'rejected' ? 'ตีกลับ' : 'รอดำเนินการ');
 									$__dt = trim((string)($__sr['decided_at_th'] ?? ''));
 									$__note = trim((string)($__sr['note'] ?? ''));
+									$__incOpen = ($__st === 'pending');
+									$__incPrevOpen = $__idx > 0 && (string)($pm_include_seq_rows[$__idx - 1]['status'] ?? '') === 'pending';
+									$__incNextOpen = isset($pm_include_seq_rows[$__idx + 1]) && (string)($pm_include_seq_rows[$__idx + 1]['status'] ?? '') === 'pending';
+									$__incLaterLocked = false;
+									for ($__lj = $__idx + 1, $__ln = count($pm_include_seq_rows); $__lj < $__ln; $__lj++) {
+										if ((string)($pm_include_seq_rows[$__lj]['status'] ?? '') !== 'pending') {
+											$__incLaterLocked = true;
+											break;
+										}
+									}
 								?>
 								<div class="pm-review-item">
 									<div class="pm-review-dot"><?= (int)($__sr['sort_order'] ?? 0) ?></div>
@@ -20573,11 +21246,18 @@ if ($op === 'add_project') {
 											}
 										?>
 									</div>
-									<?php if (defined('PLAN_ADMIN') && PLAN_ADMIN && !empty($pm_inc_req_id) && $__st === 'pending'): ?>
+									<?php if (defined('PLAN_ADMIN') && PLAN_ADMIN && !empty($pm_inc_req_id) && $__incOpen): ?>
 										<div class="pm-review-actions">
+											<?php if ($__incPrevOpen): ?>
+												<button type="button" class="btn btn-sm btn-outline-secondary pm-chain-mini pm-chain-move" data-chain="include" data-dir="up" data-request-id="<?= (int)$pm_inc_req_id ?>" data-sort-order="<?= (int)($__sr['sort_order'] ?? 0) ?>" title="เลื่อนขึ้น" aria-label="เลื่อนขึ้น"><i class="fa fa-arrow-up" aria-hidden="true"></i></button>
+											<?php endif; ?>
+											<?php if ($__incNextOpen): ?>
+												<button type="button" class="btn btn-sm btn-outline-secondary pm-chain-mini pm-chain-move" data-chain="include" data-dir="down" data-request-id="<?= (int)$pm_inc_req_id ?>" data-sort-order="<?= (int)($__sr['sort_order'] ?? 0) ?>" title="เลื่อนลง" aria-label="เลื่อนลง"><i class="fa fa-arrow-down" aria-hidden="true"></i></button>
+											<?php endif; ?>
 											<button
 												type="button"
 												class="btn btn-sm btn-pm-edit-orange pm-inc-edit-cert-row"
+												data-chain="include"
 												data-request-id="<?= (int)$pm_inc_req_id ?>"
 												data-sort-order="<?= (int)($__sr['sort_order'] ?? 0) ?>"
 												data-staff-id="<?= (int)($certMapInc[(int)($__sr['sort_order'] ?? 0)]['staff_id'] ?? 0) ?>"
@@ -20586,6 +21266,9 @@ if ($op === 'add_project') {
 											>
 												<i class="fa fa-edit"></i> แก้ไข
 											</button>
+											<?php if (count($pm_include_seq_rows) > 1 && !$__incLaterLocked): ?>
+												<button type="button" class="btn btn-sm btn-outline-danger pm-chain-mini pm-chain-del" data-chain="include" data-request-id="<?= (int)$pm_inc_req_id ?>" data-sort-order="<?= (int)($__sr['sort_order'] ?? 0) ?>" data-name="<?= htmlspecialchars((string)($__sr['staff_name'] ?? ''), ENT_QUOTES, 'UTF-8') ?>" title="ลบลำดับนี้">ลบ</button>
+											<?php endif; ?>
 										</div>
 									<?php endif; ?>
 								</div>
@@ -20594,7 +21277,7 @@ if ($op === 'add_project') {
 					<?php endif; ?>
 				</details>
 				<?php endif; ?>
-				<?php if ($pm_notify_result_txt !== '' || $pm_notify_note_txt !== '' || $pm_notify_budget_amt > 0): ?>
+				<?php if ($pm_notify_result_txt !== '' || $pm_notify_note_txt !== ''): ?>
 				<?php $pm_notify_fold_done = ($pm_notify_result_txt === 'บรรจุแผน'); ?>
 				<details class="alert mt-3 mb-2 pm-notify-result-card pm-stage-fold" <?= $pm_notify_fold_done ? '' : 'open' ?>>
 					<summary class="pm-notify-result-title pm-stage-fold-sum">ผลการบรรจุแผน</summary>
@@ -20613,10 +21296,6 @@ if ($op === 'add_project') {
 						}
 					?>
 					<div class="pm-notify-result-grid">
-						<div class="k">แหล่งงบประมาณ :</div>
-						<div class="v" style="white-space:pre-line;line-height:1.45;"><?= function_exists('pm_budget_source_label_html') ? pm_budget_source_label_html((string)$pm_notify_budget_src) : nl2br(htmlspecialchars((string)$pm_notify_budget_src, ENT_QUOTES, 'UTF-8'), false) ?></div>
-						<div class="k">วงเงิน :</div>
-						<div class="v"><?= number_format($pm_notify_budget_amt, 2) ?> บาท</div>
 						<div class="k">ผลการพิจารณา :</div>
 						<div class="v">
 							<span class="pm-notify-result-badge <?= htmlspecialchars($pm_notify_badge_cls, ENT_QUOTES, 'UTF-8') ?>">
@@ -20632,31 +21311,7 @@ if ($op === 'add_project') {
 								<?= htmlspecialchars($__notifyDisplayTxt, ENT_QUOTES, 'UTF-8') ?>
 							</span>
 						</div>
-						<?php if ($pm_notify_result_txt !== 'ไม่ผ่านการพิจารณา'): ?>
-						<div class="k">ระบบลาราชการ :</div>
-						<div class="v">
-							<?php if (!empty($pm_show_on_leave_system)): ?>
-								<span class="pm-notify-result-badge ok"><i class="fa fa-check-square"></i> แสดงรายการที่ระบบลาราชการ</span>
-							<?php else: ?>
-								<span class="text-muted">ไม่แสดง</span>
-							<?php endif; ?>
-						</div>
-						<?php endif; ?>
 					</div>
-					<?php if (!empty($pm_plan_can_edit_budget_src) && empty($pm_plan_budget_editor_rendered) && function_exists('pm_render_plan_budget_source_editor')): ?>
-						<?php
-							$pm_plan_budget_editor_rendered = true;
-							pm_render_plan_budget_source_editor(
-								(int)$edit_project_id,
-								(string)($pm_plan_budget_code ?? ''),
-								(string)($pm_plan_budget_other ?? ''),
-								is_array($pm_plan_budget_opts ?? null) ? $pm_plan_budget_opts : [],
-								(string)($years_select ?? ''),
-								!empty($pm_show_on_leave_system),
-								false
-							);
-						?>
-					<?php endif; ?>
 					<?php if ($pm_notify_note_txt !== '' && $pm_notify_result_txt !== 'บรรจุแผน'): ?>
 						<div class="pm-notify-result-note">
 							<i class="fa fa-comment-dots mr-1"></i><?= htmlspecialchars($pm_notify_note_txt, ENT_QUOTES, 'UTF-8') ?>
@@ -20983,6 +21638,19 @@ if ($op === 'add_project') {
 									} elseif ($__st === 'waiting_turn') {
 										$__badgeTxt = 'รอตรวจสอบ';
 									}
+									$__opOpen = ($__st === 'waiting_turn' || $__st === 'waiting_queue');
+									$__opPrevSt = $__idx > 0 ? (string)($pm_operate_rows[$__idx - 1]['status'] ?? '') : '';
+									$__opNextSt = isset($pm_operate_rows[$__idx + 1]) ? (string)($pm_operate_rows[$__idx + 1]['status'] ?? '') : '';
+									$__opPrevOpen = ($__opPrevSt === 'waiting_turn' || $__opPrevSt === 'waiting_queue');
+									$__opNextOpen = ($__opNextSt === 'waiting_turn' || $__opNextSt === 'waiting_queue');
+									$__opLaterLocked = false;
+									for ($__lj = $__idx + 1, $__ln = count($pm_operate_rows); $__lj < $__ln; $__lj++) {
+										$__lst = (string)($pm_operate_rows[$__lj]['status'] ?? '');
+										if ($__lst !== 'waiting_turn' && $__lst !== 'waiting_queue') {
+											$__opLaterLocked = true;
+											break;
+										}
+									}
 								?>
 								<div class="pm-review-item">
 									<div class="pm-review-dot"><?= htmlspecialchars((string)($__orow['sort_order'] ?? ($__idx + 1)), ENT_QUOTES, 'UTF-8') ?></div>
@@ -21014,6 +21682,31 @@ if ($op === 'add_project') {
 											}
 										?>
 									</div>
+									<?php if (defined('PLAN_ADMIN') && PLAN_ADMIN && $__opOpen): ?>
+										<div class="pm-review-actions">
+											<?php if ($__opPrevOpen): ?>
+												<button type="button" class="btn btn-sm btn-outline-secondary pm-chain-mini pm-chain-move" data-chain="operate" data-dir="up" data-project-id="<?= (int)$edit_project_id ?>" data-sort-order="<?= (int)($__orow['sort_order'] ?? 0) ?>" title="เลื่อนขึ้น" aria-label="เลื่อนขึ้น"><i class="fa fa-arrow-up" aria-hidden="true"></i></button>
+											<?php endif; ?>
+											<?php if ($__opNextOpen): ?>
+												<button type="button" class="btn btn-sm btn-outline-secondary pm-chain-mini pm-chain-move" data-chain="operate" data-dir="down" data-project-id="<?= (int)$edit_project_id ?>" data-sort-order="<?= (int)($__orow['sort_order'] ?? 0) ?>" title="เลื่อนลง" aria-label="เลื่อนลง"><i class="fa fa-arrow-down" aria-hidden="true"></i></button>
+											<?php endif; ?>
+											<button
+												type="button"
+												class="btn btn-sm btn-pm-edit-orange pm-inc-edit-cert-row"
+												data-chain="operate"
+												data-project-id="<?= (int)$edit_project_id ?>"
+												data-sort-order="<?= (int)($__orow['sort_order'] ?? 0) ?>"
+												data-staff-id="<?= (int)($__orow['staff_id'] ?? 0) ?>"
+												data-position="<?= htmlspecialchars((string)($__orow['position_title'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
+												title="แก้ไขผู้ตรวจสอบ/ตำแหน่ง"
+											>
+												<i class="fa fa-edit"></i> แก้ไข
+											</button>
+											<?php if (count($pm_operate_rows) > 1 && !$__opLaterLocked): ?>
+												<button type="button" class="btn btn-sm btn-outline-danger pm-chain-mini pm-chain-del" data-chain="operate" data-project-id="<?= (int)$edit_project_id ?>" data-sort-order="<?= (int)($__orow['sort_order'] ?? 0) ?>" data-name="<?= htmlspecialchars((string)($__orow['staff_name'] ?? ''), ENT_QUOTES, 'UTF-8') ?>" title="ลบลำดับนี้">ลบ</button>
+											<?php endif; ?>
+										</div>
+									<?php endif; ?>
 								</div>
 							<?php endforeach; ?>
 						</div>
@@ -21486,20 +22179,6 @@ if ($op === 'add_project') {
 							รอการอนุมัติโครงการตาม Flow (<?= (int)$pm_approve_ok_count ?>/<?= (int)$pm_approve_count ?> ลำดับ)
 						</div>
 					<?php endif; ?>
-					<?php if (!empty($pm_plan_can_edit_budget_src) && empty($pm_show_plan_admin_operate_chain) && empty($pm_plan_budget_editor_rendered) && function_exists('pm_render_plan_budget_source_editor')): ?>
-						<div class="small text-muted mt-2">แหล่งงบ: <strong class="text-dark" style="white-space:pre-line;line-height:1.45;display:inline-block;"><?= function_exists('pm_budget_source_label_html') ? pm_budget_source_label_html((string)(($pm_pa_memo_budget_src !== '' && $pm_pa_memo_budget_src !== '-') ? $pm_pa_memo_budget_src : 'ยังไม่ได้เลือก')) : htmlspecialchars(($pm_pa_memo_budget_src !== '' && $pm_pa_memo_budget_src !== '-') ? $pm_pa_memo_budget_src : 'ยังไม่ได้เลือก', ENT_QUOTES, 'UTF-8') ?></strong></div>
-						<?php
-							$pm_plan_budget_editor_rendered = true;
-							pm_render_plan_budget_source_editor(
-								(int)$edit_project_id,
-								(string)($pm_plan_budget_code ?? ''),
-								(string)($pm_plan_budget_other ?? ''),
-								is_array($pm_plan_budget_opts ?? null) ? $pm_plan_budget_opts : [],
-								(string)($years_select ?? ''),
-								!empty($pm_show_on_leave_system)
-							);
-						?>
-					<?php endif; ?>
 					<?php if (!empty($pm_approver_rows) && empty($pm_is_legacy_operate_approver)): ?>
 						<div class="pm-review-timeline mt-2">
 							<div class="pm-review-timeline-title">ลำดับผู้อนุมัติ</div>
@@ -21967,22 +22646,7 @@ if ($op === 'add_project') {
 						<span><?= htmlspecialchars($pm_pa_memo_unit, ENT_QUOTES, 'UTF-8') ?></span>
 						<span class="mx-1">·</span>
 						<span>งบ <?= htmlspecialchars($pm_pa_memo_budget_fmt, ENT_QUOTES, 'UTF-8') ?> บาท</span>
-						<span class="mx-1">·</span>
-						<span>แหล่งงบ: <strong class="text-dark" style="white-space:pre-line;line-height:1.45;display:inline-block;"><?= function_exists('pm_budget_source_label_html') ? pm_budget_source_label_html((string)(($pm_pa_memo_budget_src !== '' && $pm_pa_memo_budget_src !== '-') ? $pm_pa_memo_budget_src : 'ยังไม่ได้เลือก')) : htmlspecialchars(($pm_pa_memo_budget_src !== '' && $pm_pa_memo_budget_src !== '-') ? $pm_pa_memo_budget_src : 'ยังไม่ได้เลือก', ENT_QUOTES, 'UTF-8') ?></strong></span>
 					</div>
-					<?php if (!empty($pm_plan_can_edit_budget_src) && empty($pm_plan_budget_editor_rendered) && function_exists('pm_render_plan_budget_source_editor')): ?>
-						<?php
-							$pm_plan_budget_editor_rendered = true;
-							pm_render_plan_budget_source_editor(
-								(int)$edit_project_id,
-								(string)($pm_plan_budget_code ?? ''),
-								(string)($pm_plan_budget_other ?? ''),
-								is_array($pm_plan_budget_opts ?? null) ? $pm_plan_budget_opts : [],
-								(string)($years_select ?? ''),
-								!empty($pm_show_on_leave_system)
-							);
-						?>
-					<?php endif; ?>
 					<div class="pm-pa-approval-panel">
 						<div class="pm-pa-approval-head d-flex flex-wrap justify-content-between align-items-center">
 							<div class="pm-pa-approval-title font-weight-bold mb-0">
@@ -32992,13 +33656,15 @@ if ($op === 'add_project') {
 						<div class="pm-inc-edit-icon"><i class="fa fa-user-edit"></i></div>
 						<div>
 							<h5 class="modal-title mb-0">แก้ไขผู้ตรวจสอบ</h5>
-							<div class="pm-inc-edit-sub">ยื่นขอพิจารณาแผน • ลำดับที่ <span id="pmIncEditSortLabel">-</span></div>
+							<div class="pm-inc-edit-sub"><span id="pmIncEditChainLabel">ยื่นขอพิจารณาแผน</span> • ลำดับที่ <span id="pmIncEditSortLabel">-</span></div>
 						</div>
 					</div>
 					<button type="button" class="close pm-inc-edit-close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
 				</div>
 				<div class="modal-body pm-inc-edit-body">
 					<input type="hidden" id="pmIncEditReqId" value="">
+					<input type="hidden" id="pmIncEditProjectId" value="">
+					<input type="hidden" id="pmIncEditChain" value="include">
 					<input type="hidden" id="pmIncEditSortOrder" value="">
 					<div class="pm-inc-edit-field">
 						<label class="pm-inc-edit-lbl" for="pmIncEditStaff">ผู้ตรวจสอบ <span class="pm-inc-edit-req">*</span></label>
@@ -33237,18 +33903,43 @@ if ($op === 'add_project') {
 			$m.addClass('show').css({ display: 'block' }).attr('aria-modal', 'true').removeAttr('aria-hidden');
 		}
 
+		function pmChainReload(res){
+			if (res && Number(res.ok) === 1) {
+				if (typeof Swal !== 'undefined') {
+					Swal.fire({ icon:'success', title: String(res.msg || 'บันทึกเรียบร้อย'), timer: 1100, showConfirmButton: false })
+						.then(function(){ window.location.reload(); });
+				} else {
+					window.location.reload();
+				}
+				return true;
+			}
+			return false;
+		}
+		function pmChainPost(data){
+			return $.ajax({
+				url: '?page=project_manage&op=plan_admin_cert_chain_ajax',
+				type: 'POST',
+				dataType: 'json',
+				data: data
+			});
+		}
 		$(document).on('click', '.pm-inc-edit-cert-row', function(e){
 			e.preventDefault();
 			e.stopPropagation();
 			var $b = $(this);
+			var chain = String($b.attr('data-chain') || 'include');
 			var rid = parseInt($b.attr('data-request-id') || '0', 10) || 0;
+			var pid = parseInt($b.attr('data-project-id') || '0', 10) || 0;
 			var so = parseInt($b.attr('data-sort-order') || '0', 10) || 0;
 			var sid = parseInt($b.attr('data-staff-id') || '0', 10) || 0;
 			var pos = String($b.attr('data-position') || '').trim();
-			if (!rid || !so) return;
+			if (!so || (chain === 'operate' ? !pid : !rid)) return;
+			$('#pmIncEditChain').val(chain);
 			$('#pmIncEditReqId').val(String(rid));
+			$('#pmIncEditProjectId').val(String(pid));
 			$('#pmIncEditSortOrder').val(String(so));
 			$('#pmIncEditSortLabel').text(String(so));
+			$('#pmIncEditChainLabel').text(chain === 'operate' ? 'ขอดำเนินโครงการ' : 'ยื่นขอพิจารณาแผน');
 			$('#pmIncEditPosition').val(pos);
 			$('#pmIncEditStaff').val(sid ? String(sid) : '');
 			$('#pmIncEditMsg').addClass('d-none').text('');
@@ -33256,26 +33947,73 @@ if ($op === 'add_project') {
 			$('#pmIncEditPosition').val(pos);
 			pmOpenIncEditModal();
 		});
+		$(document).on('click', '.pm-chain-move, .pm-chain-del', function(e){
+			e.preventDefault();
+			e.stopPropagation();
+			var $b = $(this);
+			var chain = String($b.attr('data-chain') || '');
+			var so = parseInt($b.attr('data-sort-order') || '0', 10) || 0;
+			var isDel = $b.hasClass('pm-chain-del');
+			var action = isDel ? 'delete' : (String($b.attr('data-dir') || '') === 'down' ? 'move_down' : 'move_up');
+			var data = {
+				op: 'plan_admin_cert_chain_ajax',
+				chain: chain,
+				action: action,
+				sort_order: so,
+				request_id: parseInt($b.attr('data-request-id') || '0', 10) || 0,
+				project_id: parseInt($b.attr('data-project-id') || '0', 10) || 0
+			};
+			var run = function(){
+				$b.prop('disabled', true);
+				pmChainPost(data).done(function(res){
+					if (pmChainReload(res)) return;
+					var msg = (res && res.msg) ? String(res.msg) : 'บันทึกไม่สำเร็จ';
+					if (typeof Swal !== 'undefined') Swal.fire({ icon:'error', title: msg });
+					else alert(msg);
+				}).fail(function(){
+					if (typeof Swal !== 'undefined') Swal.fire({ icon:'error', title:'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้' });
+					else alert('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้');
+				}).always(function(){ $b.prop('disabled', false); });
+			};
+			if (!isDel) {
+				run();
+				return;
+			}
+			var who = String($b.attr('data-name') || 'ผู้ตรวจสอบคนนี้');
+			if (typeof Swal !== 'undefined') {
+				Swal.fire({ icon:'warning', title:'ลบผู้ตรวจสอบ?', text: who, showCancelButton:true, confirmButtonText:'ลบ', cancelButtonText:'ปิด' })
+					.then(function(r){ if (r.isConfirmed) run(); });
+			} else if (confirm('ลบ ' + who + ' ออกจากลำดับ?')) {
+				run();
+			}
+		});
 
 		$(document).on('click', '#pmIncEditSaveBtn', function(){
 			var $btn = $(this).prop('disabled', true);
+			var chain = String($('#pmIncEditChain').val() || 'include');
 			var rid = parseInt($('#pmIncEditReqId').val() || '0', 10) || 0;
+			var pid = parseInt($('#pmIncEditProjectId').val() || '0', 10) || 0;
 			var so = parseInt($('#pmIncEditSortOrder').val() || '0', 10) || 0;
 			var sid = parseInt($('#pmIncEditStaff').val() || '0', 10) || 0;
 			var pos = String($('#pmIncEditPosition').val() || '').trim();
 			var $msg = $('#pmIncEditMsg');
-			if (!rid || !so || !sid || !pos) {
+			if (!so || !sid || !pos || (chain === 'operate' ? !pid : !rid)) {
 				$msg.removeClass('d-none').text('กรุณากรอกผู้ตรวจสอบและตำแหน่งให้ครบ');
 				$btn.prop('disabled', false);
 				return;
 			}
 			$msg.addClass('d-none').text('');
-			$.ajax({
-				url: '?page=project_manage&op=plan_admin_edit_include_cert_row_ajax',
-				type: 'POST',
-				dataType: 'json',
-				data: { op:'plan_admin_edit_include_cert_row_ajax', request_id: rid, sort_order: so, staff_id: sid, position: pos }
-			}).done(function(res){
+			var req = pmChainPost({
+				op: 'plan_admin_cert_chain_ajax',
+				chain: chain,
+				action: 'edit',
+				project_id: pid,
+				request_id: rid,
+				sort_order: so,
+				staff_id: sid,
+				position: pos
+			});
+			req.done(function(res){
 				if (res && Number(res.ok) === 1) {
 					pmHideIncEditModal();
 					if (typeof Swal !== 'undefined') {
@@ -33802,6 +34540,35 @@ if ($pm_unit_filter !== '' && !empty($pm_unit_filter_keys) && !empty($project_li
 	$project_list_filtered = $__keep_by_unit;
 }
 
+// กรองตามกรอบแผนของโครงการ และพันธกิจที่สนับสนุน/AP (project_consistency)
+$pm_cons_filter_opts = pm_consistency_filter_options($db_KPI ?? null, $db_Project, (string)$years_select);
+[$pm_frame_filter, $pm_side_filter] = pm_consistency_filter_normalize(
+	isset($_GET['frame_filter']) ? (string)$_GET['frame_filter'] : '',
+	isset($_GET['side_filter']) ? (string)$_GET['side_filter'] : '',
+	$pm_cons_filter_opts
+);
+$project_list_filtered = pm_filter_projects_by_consistency($db_Project, $project_list_filtered, $pm_frame_filter, $pm_side_filter);
+
+$pm_type_filter = isset($_GET['type_filter']) ? trim((string)$_GET['type_filter']) : '';
+$pm_type_filter_options = pm_project_type_filter_options($db_Project, $pm_type_filter);
+if ($pm_type_filter !== '' && !isset($pm_type_filter_options[$pm_type_filter])) {
+	$pm_type_filter = '';
+}
+$project_list_filtered = pm_filter_projects_by_type($db_Project, $project_list_filtered, $pm_type_filter);
+
+// แหล่งงบ — เฉพาะ Admin แผน
+$pm_budget_filter = '';
+$pm_budget_filter_options = null;
+if (defined('PLAN_ADMIN') && PLAN_ADMIN) {
+	$pm_budget_filter = isset($_GET['budget_filter']) ? trim((string)$_GET['budget_filter']) : '';
+	$__pm_src_map = pm_project_budget_source_keys($db_Project, $project_list_filtered);
+	$pm_budget_filter_options = pm_budget_source_filter_options($db_Project, $__pm_src_map, $pm_budget_filter);
+	if ($pm_budget_filter !== '' && !isset($pm_budget_filter_options[$pm_budget_filter])) {
+		$pm_budget_filter = '';
+	}
+	$project_list_filtered = pm_filter_projects_by_budget_source($project_list_filtered, $__pm_src_map, $pm_budget_filter);
+}
+
 // Fallback: รองรับการเรียงลำดับแบบ server-side (กรณี JS ไม่ทำงาน)
 $pm_sort_key = isset($_GET['s']) ? trim((string) $_GET['s']) : '';
 $pm_sort_dir = isset($_GET['d']) ? trim((string) $_GET['d']) : 'asc';
@@ -33902,6 +34669,20 @@ if ($is_unit_admin) {
 	}
 	if (!isset($pm_unit_filter_list) || !is_array($pm_unit_filter_list)) {
 		$pm_unit_filter_list = [];
+	}
+	foreach (['pm_frame_filter', 'pm_side_filter', 'pm_type_filter', 'pm_budget_filter'] as $__fv) {
+		if (!isset($$__fv)) {
+			$$__fv = '';
+		}
+	}
+	if (!isset($pm_type_filter_options) || !is_array($pm_type_filter_options)) {
+		$pm_type_filter_options = [];
+	}
+	if (!isset($pm_budget_filter_options)) {
+		$pm_budget_filter_options = null;
+	}
+	if (!isset($pm_cons_filter_opts) || !is_array($pm_cons_filter_opts)) {
+		$pm_cons_filter_opts = ['frames' => [], 'sides' => [], 'aps' => []];
 	}
 	if (!isset($year_list) || !is_array($year_list)) {
 		$year_list = [];
@@ -34807,58 +35588,6 @@ if ($is_unit_admin) {
 			<?php endif ?>
 		</h5>
 		<div class="d-flex align-items-center gap-2 pm-manage-toolbar">
-			<input type="text" id="projectListSearch" class="form-control form-control-sm" style="width:320px;" placeholder="<?= (defined('PLAN_ADMIN') && PLAN_ADMIN) ? 'ค้นหา: รหัส / ชื่อโครงการ / หน่วยงาน / Tags' : 'ค้นหา: รหัสโครงการ / ชื่อโครงการ / หน่วยงาน' ?>">
-			<div class="pm-year-select-wrap">
-				<select id="pmYearSelect" class="form-control form-control-sm ace-select pm-year-select"
-				onchange="pmManageListNavigate();">
-				<?php foreach ($year_list as $y): ?>
-					<option value="<?= htmlspecialchars($y['budget_year_name']) ?>" <?= ($years_select == $y['budget_year_name']) ? 'selected' : '' ?>>
-						<?= htmlspecialchars($y['budget_year_name']) ?>
-					</option>
-				<?php endforeach ?>
-			</select>
-			</div>
-			<div class="pm-year-select-wrap">
-				<select id="pmStatusFilter" class="form-control form-control-sm ace-select pm-year-select pm-status-select"
-					title="กรองตามสถานะ"
-					onchange="pmManageListNavigate();">
-					<option value="">ทั้งหมด — สถานะ</option>
-					<?php foreach ($pm_status_filter_options as $_sf_mod => $_sf_lbl): ?>
-						<option value="<?= htmlspecialchars((string)$_sf_mod, ENT_QUOTES, 'UTF-8') ?>" <?= $pm_status_filter === (string)$_sf_mod ? 'selected' : '' ?>>
-							<?= htmlspecialchars((string)$_sf_lbl, ENT_QUOTES, 'UTF-8') ?>
-						</option>
-					<?php endforeach ?>
-				</select>
-			</div>
-			<div class="pm-year-select-wrap">
-				<select id="pmUnitFilter" class="form-control form-control-sm ace-select pm-year-select pm-unit-select"
-					title="กรองตามหน่วยงาน"
-					onchange="pmManageListNavigate();">
-					<option value="">ทั้งหมด — หน่วยงาน</option>
-					<?php foreach (($pm_unit_filter_list ?? []) as $_uf): ?>
-						<option value="<?= htmlspecialchars((string)($_uf['code'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
-							<?= ($pm_unit_filter !== '' && $pm_unit_filter === (string)($_uf['code'] ?? '')) ? 'selected' : '' ?>>
-							<?= htmlspecialchars((string)($_uf['name'] ?? ''), ENT_QUOTES, 'UTF-8') ?>
-						</option>
-					<?php endforeach ?>
-				</select>
-			</div>
-			<script>
-			function pmManageListNavigate(){
-				var yEl = document.getElementById('pmYearSelect');
-				var sEl = document.getElementById('pmStatusFilter');
-				var uEl = document.getElementById('pmUnitFilter');
-				var y = yEl ? yEl.value : '';
-				var s = sEl ? sEl.value : '';
-				var unit = uEl ? uEl.value : '';
-				var u = '?page=project_manage&years_select=' + encodeURIComponent(y)
-					+ '&project_group=<?= htmlspecialchars($project_group, ENT_QUOTES, 'UTF-8') ?>'
-					+ '<?= $include_request_id > 0 ? '&include_request_id=' . (int)$include_request_id : '' ?>';
-				if (s) u += '&status_filter=' + encodeURIComponent(s);
-				if (unit) u += '&unit_filter=' + encodeURIComponent(unit);
-				window.location = u;
-			}
-			</script>
 			<?php if ((defined('PLAN_ADMIN') && PLAN_ADMIN) && $project_group === 'plan'): ?>
 				<a href="?page=project_manage&op=add_project&years_select=<?= htmlspecialchars($years_select, ENT_QUOTES, 'UTF-8') ?>&project_group=plan&midyear=1"
 					class="btn btn-sm pm-btn-midyear">
@@ -34876,6 +35605,47 @@ if ($is_unit_admin) {
 				<?php endif ?>
 			<?php endif ?>
 		</div>
+		<?php
+			pm_render_project_filter_bar([
+				'on_change' => 'pmManageListNavigate',
+				'year_list' => $year_list,
+				'years_select' => (string)$years_select,
+				'unit_list' => $pm_unit_filter_list ?? [],
+				'unit_filter' => (string)$pm_unit_filter,
+				'status_options' => $pm_status_filter_options,
+				'status_filter' => (string)$pm_status_filter,
+				'consistency' => $pm_cons_filter_opts ?? ['frames' => [], 'sides' => [], 'aps' => []],
+				'frame_filter' => (string)$pm_frame_filter,
+				'side_filter' => (string)$pm_side_filter,
+				'type_options' => $pm_type_filter_options ?? [],
+				'type_filter' => (string)($pm_type_filter ?? ''),
+				'budget_options' => $pm_budget_filter_options ?? null,
+				'budget_filter' => (string)($pm_budget_filter ?? ''),
+				'search_id' => 'projectListSearch',
+			]);
+		?>
+		<script>
+		function pmManageListNavigate(changed){
+			var val = function(id){ var el = document.getElementById(id); return el ? el.value : ''; };
+			var side = val('pmSideFilter');
+			var frame = val('pmFrameFilter');
+			if (changed === 'frame' || changed === 'year') side = '';
+			if (changed === 'year') frame = '';
+			var u = '?page=project_manage&years_select=' + encodeURIComponent(val('pmYearSelect'))
+				+ '&project_group=<?= htmlspecialchars($project_group, ENT_QUOTES, 'UTF-8') ?>'
+				+ '<?= $include_request_id > 0 ? '&include_request_id=' . (int)$include_request_id : '' ?>';
+			var s = val('pmStatusFilter'), unit = val('pmUnitFilter'), type = val('pmTypeFilter'), budget = val('pmBudgetFilter');
+			var q = String(val('projectListSearch') || '').trim();
+			if (s) u += '&status_filter=' + encodeURIComponent(s);
+			if (unit) u += '&unit_filter=' + encodeURIComponent(unit);
+			if (type) u += '&type_filter=' + encodeURIComponent(type);
+			if (budget) u += '&budget_filter=' + encodeURIComponent(budget);
+			if (frame) u += '&frame_filter=' + encodeURIComponent(frame);
+			if (side) u += '&side_filter=' + encodeURIComponent(side);
+			if (q) u += '&q=' + encodeURIComponent(q);
+			window.location = u;
+		}
+		</script>
 	</div>
 	<div class="card-body">
 		<?php if ($include_request_id > 0 && !empty($include_request_project_ids)): ?>
@@ -34892,11 +35662,23 @@ if ($is_unit_admin) {
 			if ($pm_unit_filter !== '') {
 				$pm_list_tab_qs .= '&unit_filter=' . rawurlencode((string)$pm_unit_filter);
 			}
+			if ($pm_frame_filter !== '') {
+				$pm_list_tab_qs .= '&frame_filter=' . rawurlencode((string)$pm_frame_filter);
+			}
+			if ($pm_side_filter !== '') {
+				$pm_list_tab_qs .= '&side_filter=' . rawurlencode((string)$pm_side_filter);
+			}
+			if ($pm_type_filter !== '') {
+				$pm_list_tab_qs .= '&type_filter=' . rawurlencode((string)$pm_type_filter);
+			}
+			if ($pm_budget_filter !== '') {
+				$pm_list_tab_qs .= '&budget_filter=' . rawurlencode((string)$pm_budget_filter);
+			}
 			if ($include_request_id > 0) {
 				$pm_list_tab_qs .= '&include_request_id=' . (int)$include_request_id;
 			}
 		?>
-		<div class="mb-3">
+		<div class="mb-3 pm-list-topbar">
 			<div class="pm-group-switch">
 				<a class="pm-group-btn <?= $project_group === 'draft' ? 'pm-active-draft' : 'pm-inactive' ?>"
 					href="?page=project_manage&project_group=draft<?= htmlspecialchars($pm_list_tab_qs, ENT_QUOTES, 'UTF-8') ?>">
@@ -34907,6 +35689,7 @@ if ($is_unit_admin) {
 					แผนงานประจำปี
 				</a>
 			</div>
+			<?php pm_render_project_summary_chips(false); ?>
 		</div>
 		<div class="table-responsive pm-table-wrap">
 			<table class="table table-bordered table-hover table-striped text-95 mb-0" id="projectManageTable">
@@ -35663,60 +36446,9 @@ if ($is_unit_admin) {
 			</div>
 			<div class="modal-body">
 				<input type="hidden" id="notifyResultProjectId" value="0">
-				<input type="hidden" id="notifyResultBudgetCode" value="">
-				<input type="hidden" id="notifyResultDefaultYear" value="<?= htmlspecialchars($pm_notify_year_target, ENT_QUOTES, 'UTF-8') ?>">
 				<div class="alert alert-light mb-3 py-2 nr-unit-card">
 					<div class="small text-muted mb-1">ชื่อโครงการ</div>
 					<div class="nr-unit-name" id="notifyResultUnitName">-</div>
-				</div>
-				<div class="form-group mb-3" id="notifyResultBudgetSrcWrap">
-					<label class="nr-label nr-label-budget-src">กำหนดแหล่งงบประมาณ :</label>
-					<div class="small text-muted mb-1 font-weight-bold">
-						ปีงบประมาณ <?= htmlspecialchars($pm_notify_year_target !== '' ? $pm_notify_year_target : '-', ENT_QUOTES, 'UTF-8') ?>
-						· แสดงเฉพาะแหล่งงบของปีนี้
-					</div>
-					<div class="nr-budget-pick-wrap">
-						<div class="nr-budget-selected is-empty" id="notifyResultBudgetSelected">
-							<div class="nr-budget-selected-main">ยังไม่ได้เลือกแหล่งงบประมาณ</div>
-							<button type="button" class="btn btn-sm btn-outline-primary font-weight-bold" id="notifyResultBudgetPickBtn">
-								<i class="fa fa-search mr-1"></i>เลือกงบ
-							</button>
-						</div>
-						<div class="nr-budget-pick-panel d-none" id="notifyResultBudgetPickPanel">
-							<div class="nr-budget-pick-toolbar">
-								<span class="badge badge-primary px-2 py-1" style="font-size:.78rem;font-weight:800;">
-									ปี <?= htmlspecialchars($pm_notify_year_target !== '' ? $pm_notify_year_target : '-', ENT_QUOTES, 'UTF-8') ?>
-								</span>
-								<input type="hidden" id="notifyResultBudgetYear" value="<?= htmlspecialchars($pm_notify_year_target, ENT_QUOTES, 'UTF-8') ?>">
-								<input type="search" id="notifyResultBudgetSearch" class="form-control form-control-sm nr-budget-search" placeholder="ค้นหารหัสงบ / ชื่อแหล่ง">
-								<button type="button" class="btn btn-sm btn-outline-secondary" id="notifyResultBudgetPickClose">ปิด</button>
-							</div>
-							<div class="nr-budget-pick-scroll table-responsive">
-								<table class="table mb-0 nr-budget-pick-table">
-									<thead>
-										<tr>
-											<th style="width:18%;">รหัสงบ</th>
-											<th>ชื่อแหล่ง</th>
-											<th style="width:18%;" class="text-right">จำนวนเงิน</th>
-										</tr>
-									</thead>
-									<tbody id="notifyResultBudgetPickBody"></tbody>
-								</table>
-							</div>
-							<div class="nr-budget-pick-foot">
-								<span class="nr-budget-pick-summary" id="notifyResultBudgetPickSummary">-</span>
-								<div class="nr-budget-pick-pager" id="notifyResultBudgetPickPager"></div>
-							</div>
-						</div>
-					</div>
-					<input type="text" id="notifyResultBudgetOther" class="form-control mt-2 d-none" placeholder="ระบุแหล่งงบประมาณอื่น ๆ">
-				</div>
-				<div class="form-group mb-3" id="notifyResultBudgetAmtWrap">
-					<label class="nr-label nr-label-budget-amt">กำหนดวงเงิน :</label>
-					<div class="d-flex align-items-center">
-						<input type="text" id="notifyResultBudgetAmount" class="form-control" inputmode="decimal" placeholder="...ตัวเลข...">
-						<span class="ml-2 font-weight-bold">บาท</span>
-					</div>
 				</div>
 				<div class="form-group mb-2">
 					<label class="nr-label nr-label-decision">ผลการพิจารณา :</label>
@@ -35726,15 +36458,6 @@ if ($is_unit_admin) {
 						<option value="included_edit">เห็นชอบในหลักการและแก้ไข</option>
 						<option value="rejected">ไม่ผ่านการพิจารณา</option>
 					</select>
-				</div>
-				<div class="form-group mb-2" id="notifyResultLeaveWrap">
-					<label class="nr-leave-check mb-0">
-						<input type="checkbox" id="notifyResultShowLeave" value="1">
-						<span>
-							<span class="nr-leave-check-text">แสดงรายการที่ระบบลาราชการ</span>
-							<span class="nr-leave-check-hint">ติ๊กเพื่อให้โครงการนี้ไปแสดงต่อในระบบลาราชการ</span>
-						</span>
-					</label>
 				</div>
 				<div class="form-group mb-0 d-none" id="notifyResultNoteWrap">
 					<label class="nr-label nr-label-note" id="notifyResultNoteLabel">รายละเอียด/เหตุผล <span class="small">(จำเป็น)</span> :</label>
@@ -36198,19 +36921,6 @@ if ($is_unit_admin) {
 		var $wrap = $('#notifyResultNoteWrap');
 		var $note = $('#notifyResultNote');
 		var $lbl = $('#notifyResultNoteLabel');
-		var $budgetSrc = $('#notifyResultBudgetSrcWrap');
-		var $budgetAmt = $('#notifyResultBudgetAmtWrap');
-		if (decision === 'rejected') {
-			$budgetSrc.addClass('d-none');
-			$budgetAmt.addClass('d-none');
-			closeNotifyBudgetPicker();
-			$('#notifyResultLeaveWrap').addClass('d-none');
-			$('#notifyResultShowLeave').prop('checked', false);
-		} else {
-			$budgetSrc.removeClass('d-none');
-			$budgetAmt.removeClass('d-none');
-			$('#notifyResultLeaveWrap').removeClass('d-none');
-		}
 		if (decision === 'included_edit' || decision === 'rejected') {
 			$wrap.removeClass('d-none');
 			if ($lbl.length) {
@@ -36244,22 +36954,8 @@ if ($is_unit_admin) {
 		var $b = $(this);
 		$('#notifyResultProjectId').val($b.attr('data-id') || '0');
 		$('#notifyResultUnitName').text($b.attr('data-notify-name') || $b.attr('data-notify-unit') || '-');
-		var code = String($b.attr('data-notify-budget-code') || '').trim();
-		var label = String($b.attr('data-notify-budget-label') || '').trim();
-		if (label === '-' || /^แหล่งงบรหัส\s*/.test(label) || /^รหัสแหล่งงบ\s*/.test(label)) {
-			label = '';
-		}
-		renderNotifyBudgetSelected(code, label !== '' ? { name: label, code: code } : null);
-		$('#notifyResultBudgetOther').val($b.attr('data-notify-budget-other') || '');
-		var amtRaw = String($b.attr('data-notify-budget-total') || '');
-		$('#notifyResultBudgetAmount').val(formatBudgetInput(amtRaw));
 		$('#notifyResultDecision').val('');
 		$('#notifyResultNote').val('');
-		$('#notifyResultShowLeave').prop('checked', false);
-		$('#notifyResultLeaveWrap').removeClass('d-none');
-		$('#notifyResultBudgetSearch').val('');
-		closeNotifyBudgetPicker();
-		syncNotifyBudgetOther();
 		syncNotifyResultNote();
 		$('#modalNotifyResult').modal('show');
 	});
@@ -36300,34 +36996,12 @@ if ($is_unit_admin) {
 
 	$(document).on('click', '#notifyResultSubmitBtn', function(){
 		var projectId = parseInt($('#notifyResultProjectId').val() || '0', 10);
-		var budgetCode = String($('#notifyResultBudgetCode').val() || '').trim();
-		var budgetOther = String($('#notifyResultBudgetOther').val() || '').trim();
-		var budgetAmountRaw = String($('#notifyResultBudgetAmount').val() || '').trim();
 		var decision = String($('#notifyResultDecision').val() || '').trim();
 		var note = String($('#notifyResultNote').val() || '').trim();
-		var budgetAmountNum = parseBudgetNumber(budgetAmountRaw);
 		if (!projectId) return;
 		if (!decision) {
 			Swal.fire({icon:'warning', title:'กรุณาเลือกผลการพิจารณา'});
 			return;
-		}
-		if (decision !== 'rejected') {
-			if (!budgetCode) {
-				Swal.fire({icon:'warning', title:'กรุณาเลือกแหล่งงบประมาณ'});
-				return;
-			}
-			if (budgetCode === '99' && !budgetOther) {
-				Swal.fire({icon:'warning', title:'กรุณาระบุแหล่งงบประมาณอื่น ๆ'});
-				return;
-			}
-			if (budgetAmountRaw === '' || Number.isNaN(budgetAmountNum) || budgetAmountNum < 0) {
-				Swal.fire({icon:'warning', title:'กรุณากรอกวงเงินอนุมัติให้ถูกต้อง'});
-				return;
-			}
-		} else {
-			budgetCode = '';
-			budgetOther = '';
-			budgetAmountNum = 0;
 		}
 		if ((decision === 'included_edit' || decision === 'rejected') && !note) {
 			Swal.fire({icon:'warning', title:(decision === 'rejected' ? 'กรุณาระบุเหตุผลที่ไม่ผ่านการพิจารณา' : 'กรุณาระบุรายละเอียดที่ให้แก้ไข')});
@@ -36341,12 +37015,8 @@ if ($is_unit_admin) {
 			data: {
 				op: 'notify_plan_result_ajax',
 				project_id: projectId,
-				budget_code: budgetCode,
-				budget_other: budgetOther,
-				approved_budget: budgetAmountNum,
 				notify_result: decision,
-				notify_note: note,
-				show_on_leave_system: ($('#notifyResultShowLeave').is(':checked') && decision !== 'rejected') ? 1 : 0
+				notify_note: note
 			}
 		}).done(function(raw){
 			var res = null;
@@ -36673,6 +37343,7 @@ if ($is_unit_admin) {
 
 	function renderTable(){
 		var filtered = getFilteredRows();
+		if (window.pmUpdateSummaryChips) window.pmUpdateSummaryChips(filtered);
 		var sorted = sortRows(filtered);
 		var total = sorted.length;
 		var totalPages = Math.max(1, Math.ceil(total / perPage));

@@ -5636,6 +5636,41 @@ function staffCanEditPreProjectRichFields($db_Project, $project_id, $staff_id, $
  * สิทธิ์ดูส่วนกิจกรรม/งบประมาณในหน้าจัดการโครงการ (รวมโครงการที่อนุมัติแล้ว)
  * ไม่จำกัดสถานะเหมือน staffCanEditPreProjectRichFields — ใช้กับ render tables แบบอ่านอย่างเดียว
  */
+/**
+ * ดูเอกสารรายละเอียดโครงการได้ทุกโครงการ (อ่านอย่างเดียว) จากหน้าโครงการทั้งหมด:
+ * เฉพาะ Plan Admin หรือผู้บริหาร (มีค่าใน staff.position_dean)
+ * ห้ามใช้แทน staffCanViewPreProjectManageDetail ซึ่งใช้ตรวจสิทธิ์บันทึกด้วย
+ */
+function pm_staff_can_view_all_projects_readonly($db_Project, $staff_id, $staff_code = '', $staff_unit_code = ''): bool
+{
+    if (defined('PLAN_ADMIN') && PLAN_ADMIN) {
+        return true;
+    }
+    $staff_id = (int)$staff_id;
+    if ($staff_id <= 0) {
+        return false;
+    }
+    static $cache = [];
+    if (isset($cache[$staff_id])) {
+        return $cache[$staff_id];
+    }
+    $ok = false;
+    global $db_person;
+    if ($db_person instanceof mysqli) {
+        $q = @mysqli_query($db_person, "SELECT position_dean FROM staff WHERE id='" . $staff_id . "' LIMIT 1");
+        $r = $q ? mysqli_fetch_assoc($q) : null;
+        $ok = trim((string)($r['position_dean'] ?? '')) !== '';
+    }
+    return $cache[$staff_id] = $ok;
+}
+
+/** ใช้กับ endpoint ที่อ่านข้อมูลอย่างเดียวเท่านั้น */
+function pm_staff_can_read_project($db_Project, $project_id, $staff_id, $staff_code = '', $staff_unit_code = ''): bool
+{
+    return staffCanViewPreProjectManageDetail($db_Project, $project_id, $staff_id, $staff_code, $staff_unit_code)
+        || pm_staff_can_view_all_projects_readonly($db_Project, $staff_id, $staff_code, $staff_unit_code);
+}
+
 function staffCanViewPreProjectManageDetail($db_Project, $project_id, $staff_id, $staff_code = '', $staff_unit_code = '')
 {
     // โหมด Admin ของฝั่ง Plan: ดูรายละเอียดได้ทุกโครงการ
@@ -8788,13 +8823,14 @@ if (!function_exists('pm_staff_notify')) {
 		if (function_exists('ensureIncludeRequestTables')) {
 			ensureIncludeRequestTables($db_Project);
 		}
+		$extArgs = [(string)$kind, trim((string)$title), (string)$body, trim((string)$link_url)];
 		$kind = mysqli_real_escape_string($db_Project, substr(trim((string)$kind), 0, 48));
 		$title = mysqli_real_escape_string($db_Project, substr(trim((string)$title), 0, 255));
 		$body = mysqli_real_escape_string($db_Project, (string)$body);
 		$link = mysqli_real_escape_string($db_Project, substr(trim((string)$link_url), 0, 512));
 		$refType = mysqli_real_escape_string($db_Project, substr(trim((string)$ref_type), 0, 48));
 		$refId = (int)$ref_id;
-		return (bool)@mysqli_query(
+		$ok = (bool)@mysqli_query(
 			$db_Project,
 			"INSERT INTO project_staff_notification (staff_id, kind, title, body, link_url, ref_type, ref_id, is_read, created_at)
 			 VALUES ('{$staff_id}', '{$kind}', '{$title}', " . ($body !== '' ? "'{$body}'" : "NULL") . ",
@@ -8803,6 +8839,16 @@ if (!function_exists('pm_staff_notify')) {
 			         " . ($refId > 0 ? "'{$refId}'" : "NULL") . ",
 			         0, NOW())"
 		);
+		if ($ok) {
+			if (!function_exists('pm_notify_queue_external')) {
+				@include_once __DIR__ . '/pm_notify.php';
+			}
+			if (function_exists('pm_notify_queue_external')) {
+				pm_notify_bind_db($db_Project, null);
+				pm_notify_queue_external($staff_id, $extArgs[0], $extArgs[1], $extArgs[2], $extArgs[3]);
+			}
+		}
+		return $ok;
 	}
 }
 
@@ -9089,7 +9135,72 @@ function insertProjectIncludeRequestBundle(
         $ord++;
     }
 
+    pm_include_supersede_old_requests($db_Project, $request_id, $submitter_staff_id);
+
     return $request_id;
+}
+
+/**
+ * ปิดคำขอพิจารณาแผนเดิมที่ถูกตีกลับและยังไม่ได้กด "ยืนยันการแก้ไข" (admin_fix_sent_at ว่าง)
+ * เมื่อโครงการทุกรายการของคำขอเดิมถูกส่งในคำขอใหม่แล้ว — กันผู้ใช้ส่งคำขอเดิมกลับไปให้ผู้รับรองซ้ำ
+ *
+ * @return int[] request_id ที่ถูกปิด
+ */
+function pm_include_supersede_old_requests($db_Project, int $new_request_id, int $actor_staff_id = 0): array
+{
+    $closed = [];
+    if (!$db_Project || $new_request_id <= 0) {
+        return $closed;
+    }
+    $q = @mysqli_query(
+        $db_Project,
+        "SELECT ir.id
+         FROM project_include_request ir
+         WHERE ir.id < '" . $new_request_id . "'
+           AND IFNULL(ir.status,'') = 'rejected'
+           AND TRIM(IFNULL(ir.admin_fix_sent_at,'')) = ''
+           AND IFNULL(ir.plan_unit_decision,'') IN ('', 'returned')
+           AND EXISTS (
+                SELECT 1 FROM project_include_request_item io
+                JOIN project_include_request_item ino ON ino.project_id = io.project_id AND ino.request_id = '" . $new_request_id . "'
+                WHERE io.request_id = ir.id
+           )
+           AND NOT EXISTS (
+                SELECT 1 FROM project_include_request_item io2
+                WHERE io2.request_id = ir.id
+                  AND io2.project_id NOT IN (
+                        SELECT ino2.project_id FROM project_include_request_item ino2
+                        WHERE ino2.request_id = '" . $new_request_id . "'
+                  )
+           )"
+    );
+    while ($q && ($r = mysqli_fetch_assoc($q))) {
+        $oldId = (int)($r['id'] ?? 0);
+        if ($oldId <= 0) {
+            continue;
+        }
+        $ok = @mysqli_query(
+            $db_Project,
+            "UPDATE project_include_request
+             SET status='superseded', updated_at=NOW()
+             WHERE id='" . $oldId . "' AND status='rejected' LIMIT 1"
+        );
+        if (!$ok || mysqli_affected_rows($db_Project) <= 0) {
+            continue;
+        }
+        $meta = mysqli_real_escape_string($db_Project, (string)json_encode(['superseded_by' => $new_request_id], JSON_UNESCAPED_UNICODE));
+        @mysqli_query(
+            $db_Project,
+            "INSERT INTO project_include_request_action_log (request_id, action_type, actor_staff_id, sort_order, note, meta_json, created_at)
+             VALUES ('" . $oldId . "', 'superseded', '" . max(0, $actor_staff_id) . "', 0,
+                     'ปิดคำขอ: ส่งคำขอใหม่ #" . $new_request_id . " แทนแล้ว', '" . $meta . "', NOW())"
+        );
+        if (function_exists('pm_approve_inbox_clear_read')) {
+            pm_approve_inbox_clear_read($db_Project, 'include', 'include:' . $oldId);
+        }
+        $closed[] = $oldId;
+    }
+    return $closed;
 }
 
 function getSelectedConsistency($db_connection, $id)
@@ -11067,6 +11178,614 @@ if (!function_exists('pm_appr_json_chain_user_turn')) {
 	}
 }
 
+/**
+ * ตัวเลือกกรอง "กรอบแผนของโครงการ" และ "พันธกิจที่สนับสนุน/AP" ของปีงบที่เลือก
+ * รวมรหัสที่ถูกยกเลิกในตั้งค่าแล้วแต่ยังมีโครงการในปีนั้นใช้อยู่ (retired)
+ *
+ * @return array{frames: array<int,array>, sides: array<int,array>, aps: array<int,array>}
+ */
+if (!function_exists('pm_consistency_filter_options')) {
+	function pm_consistency_filter_options($db_KPI, $db_Project, string $year): array
+	{
+		$out = ['frames' => [], 'sides' => [], 'aps' => []];
+		if (!($db_KPI instanceof mysqli)) {
+			return $out;
+		}
+		$yrEsc = mysqli_real_escape_string($db_KPI, $year);
+		$typeRows = [];
+		$qt = @mysqli_query($db_KPI, "SELECT id, name, child_kind FROM set_type WHERE status='1' AND kpi_year='{$yrEsc}' ORDER BY sort_order ASC, id ASC");
+		while ($qt && ($r = mysqli_fetch_assoc($qt))) {
+			$typeRows[] = $r;
+		}
+		if (empty($typeRows)) {
+			$qt = @mysqli_query($db_KPI, "SELECT id, name, child_kind FROM set_type WHERE status='1' ORDER BY sort_order ASC, id ASC");
+			while ($qt && ($r = mysqli_fetch_assoc($qt))) {
+				$typeRows[] = $r;
+			}
+		}
+		$typeIds = [];
+		foreach ($typeRows as $r) {
+			$id = (string)(int)($r['id'] ?? 0);
+			$nm = trim((string)($r['name'] ?? ''));
+			if ($id === '0' || $nm === '') {
+				continue;
+			}
+			$kind = trim((string)($r['child_kind'] ?? '')) === 'side' ? 'side' : 'ap';
+			$out['frames'][] = ['id' => $id, 'name' => $nm, 'kind' => $kind];
+			$typeIds[] = $id;
+		}
+		if (!empty($typeIds)) {
+			$qs = @mysqli_query(
+				$db_KPI,
+				"SELECT id, name, code_type FROM set_side
+				 WHERE status='1' AND code_type IN (" . implode(',', $typeIds) . ")
+				 ORDER BY code_type ASC, sort_order ASC, id ASC"
+			);
+			while ($qs && ($r = mysqli_fetch_assoc($qs))) {
+				$nm = trim((string)($r['name'] ?? ''));
+				if ($nm !== '') {
+					$out['sides'][] = ['id' => (string)(int)$r['id'], 'name' => $nm, 'type' => (string)(int)($r['code_type'] ?? 0)];
+				}
+			}
+		}
+		if (function_exists('getAPList')) {
+			foreach (getAPList($db_KPI) as $r) {
+				$nm = trim((string)($r['name'] ?? ''));
+				if ($nm !== '') {
+					$out['aps'][] = ['id' => (string)(int)($r['id'] ?? 0), 'name' => $nm];
+				}
+			}
+		}
+		if (!($db_Project instanceof mysqli)) {
+			return $out;
+		}
+		$usedSide = [];
+		$usedAp = [];
+		$yrProjEsc = mysqli_real_escape_string($db_Project, $year);
+		$qu = @mysqli_query(
+			$db_Project,
+			"SELECT DISTINCT c.code_kpi_type, c.code_side, c.code_ap
+			 FROM project_consistency c
+			 JOIN pre_project p ON p.id = c.project_id AND p.status='1' AND p.year_project='{$yrProjEsc}'
+			 WHERE c.status!='99'"
+		);
+		while ($qu && ($r = mysqli_fetch_assoc($qu))) {
+			$s = (int)($r['code_side'] ?? 0);
+			$a = (int)($r['code_ap'] ?? 0);
+			if ($s > 0) {
+				$usedSide[$s] = (string)(int)($r['code_kpi_type'] ?? 0);
+			}
+			if ($a > 0) {
+				$usedAp[$a] = true;
+			}
+		}
+		foreach ($out['sides'] as $x) {
+			unset($usedSide[(int)$x['id']]);
+		}
+		foreach ($out['aps'] as $x) {
+			unset($usedAp[(int)$x['id']]);
+		}
+		if (!empty($usedSide)) {
+			$qs = @mysqli_query($db_KPI, "SELECT id, name, code_type FROM set_side WHERE id IN (" . implode(',', array_keys($usedSide)) . ") ORDER BY id ASC");
+			while ($qs && ($r = mysqli_fetch_assoc($qs))) {
+				$id = (int)$r['id'];
+				$out['sides'][] = [
+					'id' => (string)$id,
+					'name' => trim((string)($r['name'] ?? '')),
+					'type' => $usedSide[$id] !== '0' ? $usedSide[$id] : (string)(int)($r['code_type'] ?? 0),
+					'retired' => true,
+				];
+			}
+		}
+		if (!empty($usedAp)) {
+			$qa = @mysqli_query($db_KPI, "SELECT id, name FROM set_ap WHERE id IN (" . implode(',', array_keys($usedAp)) . ") ORDER BY id ASC");
+			while ($qa && ($r = mysqli_fetch_assoc($qa))) {
+				$out['aps'][] = ['id' => (string)(int)$r['id'], 'name' => trim((string)($r['name'] ?? '')), 'retired' => true];
+			}
+		}
+		return $out;
+	}
+}
+
+/** ตรวจค่า GET frame_filter / side_filter ให้ปลอดภัยและอยู่ในรายการตัวเลือก */
+if (!function_exists('pm_consistency_filter_normalize')) {
+	function pm_consistency_filter_normalize(string $frame, string $side, array $opts): array
+	{
+		$frame = trim($frame);
+		$side = trim($side);
+		if (!preg_match('/^\d{1,10}$/', $frame)) {
+			$frame = '';
+		}
+		if (!preg_match('/^(side|ap):\d{1,10}$/', $side)) {
+			$side = '';
+		}
+		if ($frame !== '') {
+			$known = false;
+			foreach ($opts['frames'] ?? [] as $f) {
+				if ($f['id'] === $frame) {
+					$known = true;
+					break;
+				}
+			}
+			if (!$known) {
+				$frame = '';
+			}
+		}
+		return [$frame, $side];
+	}
+}
+
+/** กรองรายการโครงการตามกรอบแผน/พันธกิจ/AP จาก project_consistency */
+if (!function_exists('pm_filter_projects_by_consistency')) {
+	function pm_filter_projects_by_consistency($db_Project, array $rows, string $frame, string $side): array
+	{
+		if (($frame === '' && $side === '') || empty($rows) || !($db_Project instanceof mysqli)) {
+			return $rows;
+		}
+		$pids = [];
+		foreach ($rows as $r) {
+			$pid = (int)($r['id'] ?? 0);
+			if ($pid > 0) {
+				$pids[$pid] = $pid;
+			}
+		}
+		$consByPid = [];
+		if (!empty($pids)) {
+			$qc = @mysqli_query(
+				$db_Project,
+				"SELECT project_id, code_kpi_type, code_side, code_ap FROM project_consistency
+				 WHERE status!='99' AND project_id IN (" . implode(',', $pids) . ")"
+			);
+			while ($qc && ($c = mysqli_fetch_assoc($qc))) {
+				$consByPid[(int)$c['project_id']][] = $c;
+			}
+		}
+		$sideKind = '';
+		$sideId = '';
+		if ($side !== '') {
+			[$sideKind, $sideId] = explode(':', $side, 2);
+		}
+		$keep = [];
+		foreach ($rows as $r) {
+			foreach ($consByPid[(int)($r['id'] ?? 0)] ?? [] as $c) {
+				if ($frame !== '' && trim((string)($c['code_kpi_type'] ?? '')) !== $frame) {
+					continue;
+				}
+				if ($sideKind === 'side' && trim((string)($c['code_side'] ?? '')) !== $sideId) {
+					continue;
+				}
+				if ($sideKind === 'ap' && trim((string)($c['code_ap'] ?? '')) !== $sideId) {
+					continue;
+				}
+				$keep[] = $r;
+				break;
+			}
+		}
+		return $keep;
+	}
+}
+
+/** ตัวเลือกตัวกรองประเภทโครงการ (set_project_type) id => name */
+if (!function_exists('pm_project_type_filter_options')) {
+	function pm_project_type_filter_options($db_Project, string $selected = ''): array
+	{
+		$opts = [];
+		if (!($db_Project instanceof mysqli)) {
+			return $opts;
+		}
+		$q = @mysqli_query($db_Project, "SELECT id, name, status FROM set_project_type WHERE status!='99' OR id='" . (int)$selected . "' ORDER BY id ASC");
+		while ($q && ($r = mysqli_fetch_assoc($q))) {
+			$opts[(string)$r['id']] = (string)($r['name'] ?? '');
+		}
+		return $opts;
+	}
+}
+
+/** กรองรายการโครงการตาม pre_project.code_type */
+if (!function_exists('pm_filter_projects_by_type')) {
+	function pm_filter_projects_by_type($db_Project, array $rows, string $type): array
+	{
+		if ($type === '' || empty($rows) || !($db_Project instanceof mysqli)) {
+			return $rows;
+		}
+		$pids = [];
+		foreach ($rows as $r) {
+			$pid = (int)($r['id'] ?? 0);
+			if ($pid > 0) {
+				$pids[$pid] = $pid;
+			}
+		}
+		$typeByPid = [];
+		if (!empty($pids)) {
+			$q = @mysqli_query($db_Project, "SELECT id, code_type FROM pre_project WHERE id IN (" . implode(',', $pids) . ")");
+			while ($q && ($r = mysqli_fetch_assoc($q))) {
+				$typeByPid[(int)$r['id']] = trim((string)($r['code_type'] ?? ''));
+			}
+		}
+		return array_values(array_filter($rows, static function ($r) use ($typeByPid, $type) {
+			return ($typeByPid[(int)($r['id'] ?? 0)] ?? '') === $type;
+		}));
+	}
+}
+
+/**
+ * แหล่งงบที่หน่วยแผนกำหนด (project_budget) ของแต่ละโครงการ: pid => [key => label]
+ * key = รหัสงบ, '99' = แหล่งงบอื่น ๆ ที่ระบุเอง
+ */
+if (!function_exists('pm_project_budget_source_keys')) {
+	function pm_project_budget_source_keys($db_Project, array $rows): array
+	{
+		$pids = [];
+		foreach ($rows as $r) {
+			$pid = (int)($r['id'] ?? 0);
+			if ($pid > 0) {
+				$pids[$pid] = $pid;
+			}
+		}
+		$map = [];
+		if (empty($pids) || !($db_Project instanceof mysqli)) {
+			return $map;
+		}
+		$q = @mysqli_query(
+			$db_Project,
+			"SELECT project_id, code_budget, budget_other FROM project_budget
+			 WHERE status!='99' AND project_id IN (" . implode(',', $pids) . ")"
+		);
+		while ($q && ($r = mysqli_fetch_assoc($q))) {
+			$code = trim((string)($r['code_budget'] ?? ''));
+			if ($code === '') {
+				continue;
+			}
+			$label = ($code === '99') ? 'แหล่งงบอื่น ๆ (ระบุเอง)' : trim((string)($r['budget_other'] ?? ''));
+			$pid = (int)$r['project_id'];
+			if (!isset($map[$pid][$code]) || mb_strlen($label) > mb_strlen((string)$map[$pid][$code])) {
+				$map[$pid][$code] = $label;
+			}
+		}
+		return $map;
+	}
+}
+
+/** ตัวเลือกตัวกรองแหล่งงบจากโครงการในรายการ key => label (มี '__none' = ยังไม่กำหนดแหล่งงบ) */
+if (!function_exists('pm_budget_source_filter_options')) {
+	function pm_budget_source_filter_options($db_Project, array $srcMap, string $selected = ''): array
+	{
+		$opts = [];
+		foreach ($srcMap as $codes) {
+			foreach ($codes as $code => $label) {
+				$code = (string)$code;
+				if (!isset($opts[$code]) || mb_strlen($label) > mb_strlen((string)$opts[$code])) {
+					$opts[$code] = $label;
+				}
+			}
+		}
+		if ($selected !== '' && $selected !== '__none' && !isset($opts[$selected])) {
+			$opts[$selected] = '';
+		}
+		foreach ($opts as $code => $label) {
+			if ($label === '' && $code !== '99' && function_exists('getSetBudget')) {
+				$b = getSetBudget($db_Project, $code);
+				$label = trim((string)($b['name'] ?? ''));
+			}
+			if ($label !== '' && $code !== '99' && mb_strpos($label, '/') !== false) {
+				$parts = array_values(array_filter(array_map('trim', explode('/', $label)), 'strlen'));
+				$label = end($parts) . ' (' . $code . ')';
+			}
+			$opts[$code] = $label !== '' ? $label : (string)$code;
+		}
+		$other = $opts['99'] ?? null;
+		unset($opts['99']);
+		asort($opts, SORT_STRING);
+		if ($other !== null) {
+			$opts['99'] = $other;
+		}
+		$opts['__none'] = 'ยังไม่กำหนดแหล่งงบ';
+		return $opts;
+	}
+}
+
+/** กรองรายการโครงการตามแหล่งงบที่หน่วยแผนกำหนด */
+if (!function_exists('pm_filter_projects_by_budget_source')) {
+	function pm_filter_projects_by_budget_source(array $rows, array $srcMap, string $source): array
+	{
+		if ($source === '' || empty($rows)) {
+			return $rows;
+		}
+		return array_values(array_filter($rows, static function ($r) use ($srcMap, $source) {
+			$codes = $srcMap[(int)($r['id'] ?? 0)] ?? [];
+			return $source === '__none' ? empty($codes) : isset($codes[$source]);
+		}));
+	}
+}
+
+/** ป้าย/ลำดับสถานะ A/B สำหรับตัวกรองสถานะในหน้ารายการโครงการ */
+if (!function_exists('pm_ab_status_filter_options')) {
+	/**
+	 * @param array<int,array> $abList ผลจาก pm_resolve_ab_status ของแต่ละโครงการ
+	 * @return array<string,string> mod => label เรียงตามลำดับสาย A/B
+	 */
+	function pm_ab_status_filter_options(array $abList, string $projectGroup, string $selected = ''): array
+	{
+		$labels = [
+			'a0' => 'A0 ร่าง', 'a1' => 'A1 รอส่งตรวจสอบ', 'a2' => 'A2 อยู่ระหว่างพิจารณา',
+			'a_fix' => 'A รอแก้ไข', 'a_reject' => 'A ไม่ผ่านการพิจารณา', 'midyear' => 'ยื่นระหว่างปี',
+			'b1' => 'B1 รอยื่นอนุมัติดำเนินการ', 'b_fix' => 'B รอแก้ไข', 'b2' => 'B2 อยู่ระหว่างตรวจสอบ',
+			'b3' => 'B3 อนุมัติ/อยู่ระหว่างดำเนินการ', 'b4' => 'B4 อยู่ระหว่างตรวจรายงาน',
+			'b4_done' => 'B4 รายงานผลเรียบร้อย', 'b5' => 'B5 ปิดโครงการ', 'changing' => 'เปลี่ยนแปลง',
+			'cancel_pending' => 'ขอยกเลิก', 'cancelled' => 'ยกเลิก',
+		];
+		$order = array_flip(array_keys($labels));
+		$seed = ($projectGroup === 'plan')
+			? ['b1', 'a_fix', 'b_fix', 'b2', 'b3', 'b4', 'b4_done', 'b5', 'midyear', 'changing', 'cancel_pending', 'cancelled']
+			: ['a0', 'a1', 'a2', 'a_fix', 'a_reject'];
+		$opts = [];
+		foreach ($seed as $m) {
+			$opts[$m] = $labels[$m];
+		}
+		foreach ($abList as $ab) {
+			$m = trim((string)($ab['mod'] ?? ''));
+			if ($m === '' || $m === 'unknown') {
+				continue;
+			}
+			$l = trim((string)preg_replace('/\s+\d+\s*\/\s*\d+\s*$/u', '', trim((string)($ab['label'] ?? ''))));
+			if ($l === '') {
+				$l = $labels[$m] ?? $m;
+			}
+			if (!isset($opts[$m]) || mb_strlen($l) < mb_strlen((string)$opts[$m])) {
+				$opts[$m] = $l;
+			}
+		}
+		if ($selected !== '' && isset($order[$selected]) && !isset($opts[$selected])) {
+			$opts[$selected] = $labels[$selected];
+		}
+		uksort($opts, static function ($a, $b) use ($order) {
+			$oa = $order[$a] ?? 999;
+			$ob = $order[$b] ?? 999;
+			return $oa === $ob ? strcmp((string)$a, (string)$b) : ($oa <=> $ob);
+		});
+		return $opts;
+	}
+}
+
+/**
+ * แถบค้นหา/กรองรายการโครงการ (ใช้ร่วมหน้าโครงการของฉัน และโครงการทั้งหมด)
+ * on_change: ชื่อฟังก์ชัน JS ที่รับ ('year'|'frame'|undefined)
+ */
+if (!function_exists('pm_render_project_filter_bar')) {
+	function pm_render_project_filter_bar(array $o): void
+	{
+		$h = static function ($s): string {
+			return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
+		};
+		$short = static function (string $s, int $max = 90): string {
+			return mb_strlen($s, 'UTF-8') > $max ? (mb_substr($s, 0, $max, 'UTF-8') . '…') : $s;
+		};
+		$fn = preg_replace('/[^A-Za-z0-9_]/', '', (string)($o['on_change'] ?? 'pmListFilterNavigate'));
+		$years = $o['year_list'] ?? [];
+		$yearSel = (string)($o['years_select'] ?? '');
+		$units = $o['unit_list'] ?? [];
+		$unitSel = (string)($o['unit_filter'] ?? '');
+		$statusOpts = $o['status_options'] ?? [];
+		$statusSel = (string)($o['status_filter'] ?? '');
+		$cons = $o['consistency'] ?? ['frames' => [], 'sides' => [], 'aps' => []];
+		$frameSel = (string)($o['frame_filter'] ?? '');
+		$sideSel = (string)($o['side_filter'] ?? '');
+		$typeOpts = $o['type_options'] ?? [];
+		$typeSel = (string)($o['type_filter'] ?? '');
+		$budgetOpts = $o['budget_options'] ?? null;
+		$budgetSel = (string)($o['budget_filter'] ?? '');
+		$frameKind = '';
+		foreach ($cons['frames'] as $f) {
+			if ($f['id'] === $frameSel) {
+				$frameKind = $f['kind'];
+			}
+		}
+		static $cssDone = false;
+		if (!$cssDone) {
+			$cssDone = true;
+			?>
+<style>
+.pm-list-card .card-header:has(> .pm-filter-bar){flex-wrap:wrap;}
+.pm-list-card .card-header .pm-filter-bar{flex:0 0 100%;width:100%;margin-top:.75rem;padding:.65rem .85rem .7rem;border-radius:.65rem;background:#f8f7fa;}
+.pm-filter-row{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:.5rem .55rem;}
+.pm-filter-item{position:relative;display:inline-flex;align-items:center;gap:.35rem;margin:0;height:40px;padding-left:.75rem;border-radius:.55rem;border:1px solid rgba(146,108,184,.35);background:linear-gradient(180deg,#faf7fc 0%,#f3eef8 100%);box-shadow:0 10px 18px -16px rgba(146,108,184,.45);overflow:hidden;cursor:pointer;}
+.pm-filter-item:focus-within{border-color:#926cb8;box-shadow:0 0 0 .15rem rgba(146,108,184,.22);}
+.pm-filter-lbl{font-size:.86rem;font-weight:800;color:#4a3263;white-space:nowrap;}
+.pm-filter-select{height:38px;border:0;background-color:transparent;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='10' viewBox='0 0 16 10'%3E%3Cpath fill='none' stroke='%234a3263' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M2 2l6 6 6-6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right .6rem center;background-size:14px 9px;color:#4a3263;font-size:.86rem;font-weight:800;padding:0 2.1rem 0 0;-webkit-appearance:none;-moz-appearance:none;appearance:none;cursor:pointer;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;}
+.pm-filter-select:focus{outline:none;box-shadow:none;}
+.pm-filter-year .pm-filter-select{width:5.6rem;}
+.pm-filter-unit .pm-filter-select{width:13rem;}
+.pm-filter-status .pm-filter-select{width:9.5rem;}
+.pm-filter-frame .pm-filter-select{width:12.5rem;}
+.pm-filter-side .pm-filter-select{width:13rem;}
+.pm-filter-type .pm-filter-select{width:12rem;}
+.pm-filter-budget .pm-filter-select{width:16rem;}
+.pm-filter-search-row{display:flex;justify-content:flex-end;align-items:center;gap:.55rem;margin-top:.55rem;}
+.pm-filter-search{width:320px!important;max-width:100%;height:40px!important;border-radius:.55rem!important;border:1px solid #ddd4e6!important;background:#fff!important;font-size:.85rem!important;}
+.pm-filter-search:focus{border-color:#926cb8!important;box-shadow:0 0 0 .15rem rgba(146,108,184,.22)!important;}
+.pm-filter-search::placeholder{color:#9ca3af;}
+@media (max-width:767px){.pm-filter-row{justify-content:flex-start;}.pm-filter-search-row{justify-content:stretch;flex-wrap:wrap;}.pm-filter-search{width:100%!important;}}
+@media print{.pm-filter-bar{display:none!important;}}
+</style>
+			<?php
+		}
+		?>
+		<div class="pm-filter-bar">
+			<div class="pm-filter-row">
+				<label class="pm-filter-item pm-filter-year" title="ปีงบประมาณ">
+					<span class="pm-filter-lbl">ปีงบประมาณ</span>
+					<select id="pmYearSelect" class="pm-filter-select" onchange="<?= $fn ?>('year');">
+						<?php foreach ($years as $y): $yv = (string)($y['budget_year_name'] ?? ''); ?>
+							<option value="<?= $h($yv) ?>" <?= $yearSel === $yv ? 'selected' : '' ?>><?= $h($yv) ?></option>
+						<?php endforeach ?>
+					</select>
+				</label>
+				<label class="pm-filter-item pm-filter-unit" title="กรองตามหน่วยงาน">
+					<select id="pmUnitFilter" class="pm-filter-select" onchange="<?= $fn ?>();">
+						<option value="">หน่วยงาน</option>
+						<?php foreach ($units as $u): $uv = (string)($u['code'] ?? ''); ?>
+							<option value="<?= $h($uv) ?>" <?= ($unitSel !== '' && $unitSel === $uv) ? 'selected' : '' ?>><?= $h($u['name'] ?? '') ?></option>
+						<?php endforeach ?>
+					</select>
+				</label>
+				<label class="pm-filter-item pm-filter-status" title="กรองตามสถานะ">
+					<select id="pmStatusFilter" class="pm-filter-select" onchange="<?= $fn ?>();">
+						<option value="">สถานะ</option>
+						<?php foreach ($statusOpts as $m => $l): ?>
+							<option value="<?= $h($m) ?>" <?= $statusSel === (string)$m ? 'selected' : '' ?>><?= $h($l) ?></option>
+						<?php endforeach ?>
+					</select>
+				</label>
+				<?php if (!empty($typeOpts)): ?>
+				<label class="pm-filter-item pm-filter-type" title="กรองตามประเภทโครงการ">
+					<select id="pmTypeFilter" class="pm-filter-select" onchange="<?= $fn ?>();">
+						<option value="">ประเภทโครงการ</option>
+						<?php foreach ($typeOpts as $tv => $tl): ?>
+							<option value="<?= $h($tv) ?>" <?= $typeSel === (string)$tv ? 'selected' : '' ?>><?= $h($tl) ?></option>
+						<?php endforeach ?>
+					</select>
+				</label>
+				<?php endif ?>
+				<?php if (is_array($budgetOpts)): ?>
+				<label class="pm-filter-item pm-filter-budget" title="กรองตามแหล่งงบที่หน่วยแผนกำหนด">
+					<select id="pmBudgetFilter" class="pm-filter-select" onchange="<?= $fn ?>();">
+						<option value="">แหล่งงบ</option>
+						<?php foreach ($budgetOpts as $bv => $bl): ?>
+							<option value="<?= $h($bv) ?>" title="<?= $h($bl) ?>" <?= $budgetSel === (string)$bv ? 'selected' : '' ?>><?= $h($short((string)$bl)) ?></option>
+						<?php endforeach ?>
+					</select>
+				</label>
+				<?php endif ?>
+				<label class="pm-filter-item pm-filter-frame" title="กรองตามกรอบแผนของโครงการ">
+					<select id="pmFrameFilter" class="pm-filter-select" onchange="<?= $fn ?>('frame');">
+						<option value="">กรอบแผนของโครงการ</option>
+						<?php foreach ($cons['frames'] as $f): ?>
+							<option value="<?= $h($f['id']) ?>" <?= $frameSel === $f['id'] ? 'selected' : '' ?>><?= $h($f['name']) ?></option>
+						<?php endforeach ?>
+					</select>
+				</label>
+				<label class="pm-filter-item pm-filter-side" title="กรองตามพันธกิจที่สนับสนุน/AP">
+					<select id="pmSideFilter" class="pm-filter-select" onchange="<?= $fn ?>();">
+						<option value="">พันธกิจที่สนับสนุน/AP</option>
+						<?php if ($frameKind !== 'ap' && !empty($cons['sides'])): ?>
+							<optgroup label="พันธกิจที่สนับสนุน">
+								<?php foreach ($cons['sides'] as $sd):
+									if ($frameSel !== '' && $sd['type'] !== $frameSel) {
+										continue;
+									}
+									$v = 'side:' . $sd['id'];
+								?>
+									<option value="<?= $h($v) ?>" <?= $sideSel === $v ? 'selected' : '' ?>><?= $h($sd['name'] . (!empty($sd['retired']) ? ' (ยกเลิกแล้ว)' : '')) ?></option>
+								<?php endforeach ?>
+							</optgroup>
+						<?php endif ?>
+						<?php if ($frameKind !== 'side' && !empty($cons['aps'])): ?>
+							<optgroup label="แผนปฏิบัติการ (AP)">
+								<?php foreach ($cons['aps'] as $ap): $v = 'ap:' . $ap['id']; ?>
+									<option value="<?= $h($v) ?>" title="<?= $h($ap['name']) ?>" <?= $sideSel === $v ? 'selected' : '' ?>><?= $h($short($ap['name']) . (!empty($ap['retired']) ? ' (ยกเลิกแล้ว)' : '')) ?></option>
+								<?php endforeach ?>
+							</optgroup>
+						<?php endif ?>
+					</select>
+				</label>
+			</div>
+			<div class="pm-filter-search-row">
+				<?= (string)($o['search_extra_html'] ?? '') ?>
+				<input type="search" id="<?= $h($o['search_id'] ?? 'projectListSearch') ?>" class="form-control form-control-sm pm-filter-search" autocomplete="off" placeholder="ค้นหา: รหัส / ชื่อโครงการ / หน่วยงาน / Tags" value="<?= $h($o['search_value'] ?? '') ?>">
+			</div>
+		</div>
+		<?php
+	}
+}
+
+/**
+ * ชิปสรุปจำนวนโครงการ / งบประมาณรวม / เบิกจ่ายรวม (ค่าอัปเดตด้วย JS ตามรายการที่กรองอยู่)
+ */
+if (!function_exists('pm_render_project_summary_chips')) {
+	function pm_render_project_summary_chips(bool $showDisburse): void
+	{
+		static $cssDone = false;
+		if (!$cssDone) {
+			$cssDone = true;
+			?>
+<style>
+.pm-list-topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem;}
+.pm-sum-chips{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:.6rem;}
+.pm-sum-chip{display:inline-flex;align-items:baseline;gap:.55rem;padding:.55rem 1rem;border-radius:.85rem;color:#3b2155;white-space:nowrap;}
+.pm-sum-chip .k{font-weight:800;font-size:.92rem;}
+.pm-sum-chip .v{font-weight:900;font-size:1.3rem;line-height:1;font-variant-numeric:tabular-nums;}
+.pm-sum-chip .u{font-weight:500;font-size:.9rem;}
+.pm-sum-chip.is-count{background:#f3eef8;}
+.pm-sum-chip.is-budget{background:#e6f6ec;}
+.pm-sum-chip.is-disb{background:#fdf9e3;}
+@media (max-width:767px){.pm-sum-chips{justify-content:flex-start;}.pm-sum-chip .v{font-size:1.1rem;}}
+</style>
+			<?php
+		}
+		?>
+		<div class="pm-sum-chips" aria-live="polite">
+			<span class="pm-sum-chip is-count"><span class="k">จำนวนโครงการ</span><span class="v" id="pmSumCount">0</span><span class="u">โครงการ</span></span>
+			<span class="pm-sum-chip is-budget"><span class="k">งบประมาณรวม</span><span class="v" id="pmSumBudget">0</span><span class="u">บาท</span></span>
+			<?php if ($showDisburse): ?>
+				<span class="pm-sum-chip is-disb"><span class="k">เบิกจ่ายรวม</span><span class="v" id="pmSumDisb">0</span><span class="u">บาท</span></span>
+			<?php endif ?>
+		</div>
+		<script>
+		window.pmUpdateSummaryChips = function($rows){
+			var n = 0, b = 0, d = 0;
+			var num = function(v){ return parseFloat(String(v || '0').replace(/,/g, '')) || 0; };
+			$rows.each(function(){
+				n++;
+				b += num(this.getAttribute('data-budget'));
+				d += num(this.getAttribute('data-disb'));
+			});
+			var fmt = function(v){
+				return v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+			};
+			var set = function(id, t){ var el = document.getElementById(id); if (el) el.textContent = t; };
+			set('pmSumCount', n.toLocaleString('en-US'));
+			set('pmSumBudget', fmt(b));
+			set('pmSumDisb', fmt(d));
+		};
+		</script>
+		<?php
+	}
+}
+
+/** ลำดับ JSON: ผู้ใช้กดผ่าน/ตีกลับในลำดับของตนแล้วหรือยัง */
+if (!function_exists('pm_appr_json_chain_user_decided')) {
+	function pm_appr_json_chain_user_decided($chainJson, array $decBySo, int $sid): bool
+	{
+		$sid = (int)$sid;
+		if ($sid <= 0) {
+			return false;
+		}
+		$arr = is_array($chainJson) ? $chainJson : json_decode((string)$chainJson, true);
+		if (!is_array($arr)) {
+			return false;
+		}
+		$n = 0;
+		foreach ($arr as $c) {
+			if (!is_array($c)) {
+				continue;
+			}
+			$n++;
+			$so = (int)($c['sort_order'] ?? 0);
+			if ($so <= 0) {
+				$so = $n;
+			}
+			if ((int)($c['staff_id'] ?? 0) !== $sid) {
+				continue;
+			}
+			$dec = strtolower(trim((string)($decBySo[$so] ?? '')));
+			if ($dec === 'approved' || $dec === 'rejected') {
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
 if (!function_exists('pm_staff_is_reviewer_or_approver_on_project')) {
 	/** User ที่เป็นผู้ตรวจสอบ/ผู้อนุมัติของโครงการนี้ในคิวปัจจุบัน */
 	function pm_staff_is_reviewer_or_approver_on_project($db_Project, int $projectId, int $staffId): bool
@@ -11276,7 +11995,7 @@ if (!function_exists('pm_approve_menu_badge_counts')) {
 			   ON d.request_id = c.request_id AND d.sort_order = c.sort_order
 			 WHERE c.staff_id='" . $staff_id . "'
 			   AND (d.id IS NULL OR TRIM(IFNULL(d.decision,'')) = '')
-			   AND IFNULL(ir.status,'') NOT IN ('cancelled')"
+			   AND IFNULL(ir.status,'') NOT IN ('cancelled','superseded')"
 		);
 		$incNeedPrev = [];
 		while ($qInc && ($r = mysqli_fetch_assoc($qInc))) {
@@ -11381,7 +12100,7 @@ if (!function_exists('pm_approve_menu_badge_counts')) {
 				$db_Project,
 				"SELECT ir.id
 				 FROM project_include_request ir
-				 WHERE IFNULL(ir.status,'') NOT IN ('cancelled')
+				 WHERE IFNULL(ir.status,'') NOT IN ('cancelled','superseded')
 				   AND TRIM(IFNULL(ir.plan_unit_decision,'')) = ''
 				   AND EXISTS (
 						SELECT 1
@@ -11460,6 +12179,30 @@ if (!function_exists('pm_approve_menu_badge_counts')) {
 		);
 		while ($qIncRetOwn && ($ir = mysqli_fetch_assoc($qIncRetOwn))) {
 			$rid = (int)($ir['request_id'] ?? 0);
+			if ($rid > 0 && empty($incSeen[$rid])) {
+				$incSeen[$rid] = true;
+				$counts['include']++;
+			}
+		}
+		$qIncSendFix = @mysqli_query(
+			$db_Project,
+			"SELECT ir.id
+			 FROM project_include_request ir
+			 WHERE ir.submitter_staff_id='" . $staff_id . "'
+			   AND IFNULL(ir.status,'') = 'rejected'
+			   AND TRIM(IFNULL(ir.admin_fix_sent_at,'')) = ''
+			   AND EXISTS (
+					SELECT 1 FROM project_include_request_item i
+					WHERE i.request_id = ir.id AND IFNULL(i.return_selected,0)=1
+			   )
+			   AND NOT EXISTS (
+					SELECT 1 FROM project_include_request_item i2
+					WHERE i2.request_id = ir.id AND IFNULL(i2.return_selected,0)=1
+					  AND IFNULL(i2.fix_status,'') NOT IN ('confirmed','admin_sent')
+			   )"
+		);
+		while ($qIncSendFix && ($ir = mysqli_fetch_assoc($qIncSendFix))) {
+			$rid = (int)($ir['id'] ?? 0);
 			if ($rid > 0 && empty($incSeen[$rid])) {
 				$incSeen[$rid] = true;
 				$counts['include']++;
@@ -11681,12 +12424,24 @@ if (!function_exists('pm_approve_menu_badge_counts')) {
 				}
 			}
 			if ($inCert && $st === 'pending') {
-				$counts['change']++;
-				continue;
+				$cDec = pm_appr_dec_map_by_so(
+					$db_Project,
+					"SELECT sort_order, decision FROM project_change_certifier_decision WHERE request_id='" . $rid . "'"
+				);
+				if (pm_appr_json_chain_user_turn($cr['certifiers_json'] ?? '', $cDec, $staff_id)) {
+					$counts['change']++;
+					continue;
+				}
 			}
 			if ($inAppr && $st === 'pending_approve') {
-				$counts['change']++;
-				continue;
+				$aDec = pm_appr_dec_map_by_so(
+					$db_Project,
+					"SELECT sort_order, decision FROM project_change_approver_decision WHERE request_id='" . $rid . "'"
+				);
+				if (pm_appr_json_chain_user_turn($cr['approvers_json'] ?? '', $aDec, $staff_id)) {
+					$counts['change']++;
+					continue;
+				}
 			}
 			if ($isPlanAdmin && ($st === 'waiting_plan' || ($st === 'approved' && $appliedAt === ''))) {
 				$counts['change']++;
